@@ -1,0 +1,10 @@
+node_modules/
+worker.js
+*.bak
+*.bak-*
+.env
+.env.*
+.dev.vars
+__pycache__/
+*.pyc
+.DS_Store

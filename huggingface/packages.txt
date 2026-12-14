@@ -1,0 +1,6 @@
+tesseract-ocr
+tesseract-ocr-ara
+ghostscript
+libreoffice-nogui
+fonts-noto-core
+fonts-dejavu-core

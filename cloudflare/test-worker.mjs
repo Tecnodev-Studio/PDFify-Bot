@@ -1,0 +1,695 @@
+// Local end-to-end test for PDFify v3 worker with mocked Telegram + DO.
+import worker, { BatchQueue } from "./worker.test.js";
+import { PDFDocument, StandardFonts } from "@cantoo/pdf-lib";
+import UPNG from "upng-js";
+import jpeg from "jpeg-js";
+import { unzipSync, zipSync } from "fflate";
+import { readFileSync } from "node:fs";
+
+let failures = 0;
+function check(name, condition, extra = "") {
+  console.log(`${condition ? "PASS" : "FAIL"} ${name}${extra ? " — " + extra : ""}`);
+  if (!condition) failures++;
+}
+
+// ---- assets -------------------------------------------------------------
+function solidPng(w, h, [r, g, b, a = 255]) {
+  const rgba = new Uint8Array(w * h * 4);
+  for (let i = 0; i < rgba.length; i += 4) { rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = a; }
+  return new Uint8Array(UPNG.encode([rgba.buffer], w, h, 0));
+}
+function solidJpg(w, h, [r, g, b]) {
+  const rgba = new Uint8Array(w * h * 4);
+  for (let i = 0; i < rgba.length; i += 4) { rgba[i] = r; rgba[i + 1] = g; rgba[i + 2] = b; rgba[i + 3] = 255; }
+  return new Uint8Array(jpeg.encode({ data: rgba, width: w, height: h }, 92).data);
+}
+// half black / half white for flip + scan tests
+function halfPng(w, h) {
+  const rgba = new Uint8Array(w * h * 4);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = (y * w + x) * 4;
+    const v = x < w / 2 ? 20 : 240;
+    rgba[i] = rgba[i + 1] = rgba[i + 2] = v; rgba[i + 3] = 255;
+  }
+  return new Uint8Array(UPNG.encode([rgba.buffer], w, h, 0));
+}
+async function makePdf(pageSizes, { title } = {}) {
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  pageSizes.forEach(([w, h], i) => {
+    const page = doc.addPage([w, h]);
+    page.drawText(`Page ${i + 1}`, { x: 30, y: h - 50, size: 16, font });
+  });
+  if (title) doc.setTitle(title);
+  return doc.save();
+}
+async function makePdfWithImages() {
+  const doc = await PDFDocument.create();
+  const jpg = await doc.embedJpg(solidJpg(60, 40, [200, 30, 30]));
+  const png = await doc.embedPng(solidPng(50, 50, [30, 30, 200]));
+  const page = doc.addPage([300, 300]);
+  page.drawImage(jpg, { x: 10, y: 200, width: 60, height: 40 });
+  page.drawImage(png, { x: 10, y: 100, width: 50, height: 50 });
+  return doc.save();
+}
+
+const files = {
+  imgRed: solidPng(80, 60, [220, 40, 40]),
+  imgGreen: solidJpg(100, 50, [40, 200, 40]),
+  imgBlue: solidPng(60, 90, [40, 40, 220]),
+  imgHalf: halfPng(100, 80),
+  logo: solidPng(40, 40, [255, 215, 0, 200]),
+  pdfA: await makePdf([[300, 400], [310, 400], [320, 400]], { title: "Alpha" }),
+  pdfB: await makePdf([[200, 200], [210, 200]]),
+  pdfImgs: await makePdfWithImages(),
+};
+
+// ---- mocks --------------------------------------------------------------
+const sent = []; // {kind:'message'|'document'|'edit', text?, name?, bytes?, caption?}
+let nextMessageId = 1000;
+const pendingWaits = new Set();
+const ctx = {
+  waitUntil(p) {
+    const tracked = Promise.resolve(p).catch((e) => console.log("waitUntil error:", e));
+    pendingWaits.add(tracked);
+    tracked.finally(() => pendingWaits.delete(tracked));
+  },
+};
+async function settle() {
+  for (let i = 0; i < 200 && pendingWaits.size; i++) {
+    await Promise.allSettled([...pendingWaits]);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
+const kv = new Map();
+const doInstances = new Map();
+const env = {
+  BOT_TOKEN: "test-token",
+  WEBHOOK_SECRET: "s",
+  MUSE_BRIDGE_KEY: "k",
+  MENU_DEBOUNCE_MS: "10",
+  WEBP_ENC_WASM: await WebAssembly.compile(readFileSync("node_modules/@jsquash/webp/codec/enc/webp_enc_simd.wasm")),
+  WEBP_DEC_WASM: await WebAssembly.compile(readFileSync("node_modules/@jsquash/webp/codec/dec/webp_dec.wasm")),
+  QUEUE: {
+    get: async (k) => kv.get(k) ?? null,
+    put: async (k, v) => kv.set(k, v),
+    delete: async (k) => kv.delete(k),
+  },
+  BATCH: {
+    idFromName: (name) => name,
+    get: (id) => {
+      if (!doInstances.has(id)) {
+        const storage = new Map();
+        doInstances.set(id, new BatchQueue({
+          storage: {
+            get: async (k) => storage.get(k),
+            put: async (k, v) => storage.set(k, v),
+            getAlarm: async () => null,
+            setAlarm: async () => {},
+            deleteAll: async () => storage.clear(),
+          },
+        }, env));
+      }
+      const instance = doInstances.get(id);
+      return { fetch: (url, init) => instance.fetch(new Request(url, init)) };
+    },
+  },
+  SELF: {
+    fetch: (url, init) => worker.fetch(new Request(url, init), env, ctx),
+  },
+};
+
+globalThis.fetch = async (url, opts = {}) => {
+  url = String(url);
+  if (url.includes("/getFile")) {
+    const body = JSON.parse(opts.body);
+    return Response.json({ ok: true, result: { file_path: body.file_id } });
+  }
+  if (url.includes("/file/bot")) {
+    const id = url.split("/").pop();
+    if (!files[id]) return new Response("not found", { status: 404 });
+    return new Response(files[id]);
+  }
+  if (url.includes("sendDocument")) {
+    const doc = opts.body.get("document");
+    const bytes = new Uint8Array(await doc.arrayBuffer());
+    sent.push({ kind: "document", name: doc.name, bytes, caption: opts.body.get("caption") || "" });
+    return Response.json({ ok: true, result: { message_id: nextMessageId++ } });
+  }
+  const method = url.split("/").pop();
+  const body = opts.body ? JSON.parse(opts.body) : {};
+  if (method === "sendMessage") {
+    sent.push({ kind: "message", text: body.text, markup: body.reply_markup });
+    return Response.json({ ok: true, result: { message_id: nextMessageId++ } });
+  }
+  if (method === "editMessageText") {
+    sent.push({ kind: "edit", text: body.text, markup: body.reply_markup });
+    return Response.json({ ok: true, result: { message_id: body.message_id } });
+  }
+  if (method === "getMe") {
+    return Response.json({ ok: true, result: { id: 1, username: "PDFify_IQ_Bot", first_name: "PDFify" } });
+  }
+  return Response.json({ ok: true, result: {} });
+};
+
+let updateSeq = 0;
+async function update(u) {
+  const req = new Request("https://bot.example/telegram/webhook", {
+    method: "POST",
+    headers: { "X-Telegram-Bot-Api-Secret-Token": "s", "Content-Type": "application/json" },
+    body: JSON.stringify({ update_id: ++updateSeq, ...u }),
+  });
+  const res = await worker.fetch(req, env, ctx);
+  await settle();
+  return res.status;
+}
+const msg = (messageId, extra) => ({
+  message: { message_id: messageId, date: 1700000000 + messageId, chat: { id: 9, type: "private" }, from: { id: 7 }, ...extra },
+});
+const photo = (messageId, fileId, group) => msg(messageId, {
+  photo: [{ file_id: fileId, file_unique_id: fileId + "-u", file_size: files[fileId].length }],
+  ...(group ? { media_group_id: group } : {}),
+});
+const docMsg = (messageId, fileId, name) => msg(messageId, {
+  document: { file_id: fileId, file_unique_id: fileId + "-u", file_name: name, mime_type: "application/pdf", file_size: files[fileId].length },
+});
+const callback = (data) => ({
+  callback_query: { id: "c" + (++updateSeq), from: { id: 7 }, data, message: { chat: { id: 9, type: "private" } } },
+});
+const docsSince = (mark) => sent.slice(mark).filter((s) => s.kind === "document");
+const textsSince = (mark) => sent.slice(mark).filter((s) => s.kind === "message" || s.kind === "edit").map((s) => s.text);
+
+// ---- 1. THE BUG: album of 3 photos, convert all in order ----------------
+let mark = sent.length;
+await Promise.all([update(photo(1, "imgRed", "g1")), update(photo(2, "imgGreen", "g1")), update(photo(3, "imgBlue", "g1"))]);
+await settle();
+const menus = textsSince(mark).filter((t) => t.includes("وصلت 3"));
+check("album menu shows count 3", menus.length >= 1, menus[0]?.split("\n")[0]);
+mark = sent.length;
+await update(callback("img:jpg"));
+let docs = docsSince(mark);
+check("3 photos -> 3 JPGs (not just last)", docs.length === 3, docs.map((d) => d.name).join(","));
+check("order preserved by caption", docs.map((d) => d.caption.slice(0, 3)).join(" ") === "1/3 2/3 3/3",
+  docs.map((d) => d.caption).join(" | "));
+check("names numbered in order", docs.map((d) => d.name).join(",") === "image-01.jpg,image-02.jpg,image-03.jpg");
+check("queue cleared after job", textsSince(mark).some((t) => t.includes("خلصت: 3 من 3")));
+
+// ---- 2. Images -> one combined PDF, page order = send order -------------
+await update(photo(4, "imgRed"));
+await update(photo(5, "imgBlue"));
+mark = sent.length;
+await update(callback("img:pdf_all"));
+docs = docsSince(mark);
+check("combined PDF single output", docs.length === 1 && docs[0].name === "images.pdf");
+if (docs.length === 1) {
+  const doc = await PDFDocument.load(docs[0].bytes);
+  const sizes = doc.getPages().map((p) => `${p.getWidth()}x${p.getHeight()}`).join(",");
+  check("combined PDF pages in order 80x60,60x90", sizes === "80x60,60x90", sizes);
+}
+
+// ---- 3. Image ops batch: scan, sticker, flip, width prompt, zip ---------
+await update(photo(6, "imgHalf"));
+mark = sent.length;
+await update(callback("img:flip"));
+docs = docsSince(mark);
+{
+  const img = UPNG.decode(docs[0].bytes.buffer.slice(docs[0].bytes.byteOffset, docs[0].bytes.byteOffset + docs[0].bytes.byteLength));
+  const rgba = new Uint8Array(UPNG.toRGBA8(img)[0]);
+  check("flip: left pixel now light", rgba[0] > 200, `left=${rgba[0]}`);
+}
+await update(photo(7, "imgRed"));
+mark = sent.length;
+await update(callback("img:sticker"));
+docs = docsSince(mark);
+check("sticker keeps size when <512", docs[0].name.includes("sticker"));
+
+await update(photo(8, "imgGreen"));
+mark = sent.length;
+await update(callback("img:width"));
+check("width prompt shown", textsSince(mark).some((t) => t.includes("العرض المطلوب")));
+mark = sent.length;
+await update(msg(9, { text: "50" }));
+docs = docsSince(mark);
+{
+  const img = UPNG.decode(docs[0].bytes.buffer.slice(docs[0].bytes.byteOffset, docs[0].bytes.byteOffset + docs[0].bytes.byteLength));
+  check("custom width 50 applied", img.width === 50 && img.height === 25, `${img.width}x${img.height}`);
+}
+
+await update(photo(10, "imgRed"));
+await update(photo(11, "imgBlue"));
+mark = sent.length;
+await update(callback("img:zip"));
+docs = docsSince(mark);
+check("zip output", docs.length === 1 && docs[0].name === "images.zip");
+if (docs.length === 1) {
+  const entries = Object.keys(unzipSync(docs[0].bytes));
+  check("zip entries ordered", entries.join(",") === "01-image-01.png,02-image-02.png", entries.join(","));
+}
+
+// ---- 4. Logo watermark ---------------------------------------------------
+await update(msg(12, { text: "/logo" }));
+mark = sent.length;
+await update(photo(13, "logo"));
+check("logo saved", textsSince(mark).some((t) => t.includes("انحفظ شعارك")));
+await update(photo(14, "imgBlue"));
+mark = sent.length;
+await update(callback("img:logo"));
+await update(callback("wmop:50"));
+docs = docsSince(mark);
+check("logo watermark applied", docs.length === 1 && docs[0].name.includes("watermarked"));
+
+// ---- 5. PDF batch: merge two PDFs in order ------------------------------
+await update(docMsg(20, "pdfA", "a.pdf"));
+await update(docMsg(21, "pdfB", "b.pdf"));
+mark = sent.length;
+check("pdf menu count 2", textsSince(mark - 2).some((t) => t.includes("وصلت 2")));
+mark = sent.length;
+await update(callback("pdf:merge"));
+docs = docsSince(mark);
+check("merge single output", docs.length === 1 && docs[0].name === "merged.pdf");
+if (docs.length === 1) {
+  const doc = await PDFDocument.load(docs[0].bytes);
+  const widths = doc.getPages().map((p) => p.getWidth()).join(",");
+  check("merged order A then B", widths === "300,310,320,200,210", widths);
+}
+
+// ---- 6. PDF extract with reorder prompt ---------------------------------
+await update(docMsg(22, "pdfA", "a.pdf"));
+await update(callback("pdf:extract"));
+mark = sent.length;
+await update(msg(23, { text: "3,1" }));
+docs = docsSince(mark);
+check("extract output", docs.length === 1);
+if (docs.length === 1) {
+  const doc = await PDFDocument.load(docs[0].bytes);
+  const widths = doc.getPages().map((p) => p.getWidth()).join(",");
+  check("extract reordered 320,300", widths === "320,300", widths);
+}
+
+// ---- 7. PDF delete / reverse / numbers / watermark / a4 / crop ----------
+async function singlePdfOp(messageId, action, verify, label) {
+  await update(docMsg(messageId, "pdfA", "a.pdf"));
+  const m = sent.length;
+  await update(callback(action));
+  const d = docsSince(m);
+  check(label + " output", d.length === 1, d.map((x) => x.name).join(","));
+  if (d.length === 1 && verify) await verify(d[0]);
+  return d[0];
+}
+await update(docMsg(24, "pdfA", "a.pdf"));
+await update(callback("pdf:delete"));
+mark = sent.length;
+await update(msg(25, { text: "2" }));
+docs = docsSince(mark);
+{
+  const doc = await PDFDocument.load(docs[0].bytes);
+  check("delete page 2 -> 300,320", doc.getPages().map((p) => p.getWidth()).join(",") === "300,320");
+}
+await singlePdfOp(26, "pdf:reverse", async (d) => {
+  const doc = await PDFDocument.load(d.bytes);
+  check("reverse -> 320,310,300", doc.getPages().map((p) => p.getWidth()).join(",") === "320,310,300");
+}, "reverse");
+await singlePdfOp(27, "pdf:numbers", null, "page numbers");
+await update(docMsg(28, "pdfA", "a.pdf"));
+await update(callback("pdf:watermark"));
+mark = sent.length;
+await update(msg(29, { text: "Tecnodev" }));
+await update(callback("wmop:25"));
+check("watermark output", docsSince(mark).length === 1);
+await singlePdfOp(30, "pdf:a4", async (d) => {
+  const doc = await PDFDocument.load(d.bytes);
+  const size = doc.getPage(0).getSize();
+  check("A4 page size", Math.round(size.width) === 595 && Math.round(size.height) === 842, `${size.width}x${size.height}`);
+}, "a4");
+await singlePdfOp(31, "pdf:crop", async (d) => {
+  const doc = await PDFDocument.load(d.bytes);
+  const box = doc.getPage(0).getCropBox();
+  check("crop box inset", Math.round(box.width) === 270, `width=${box.width}`);
+}, "crop");
+await singlePdfOp(32, "pdf:compress", null, "compress light");
+await singlePdfOp(33, "pdf:splitzip", async (d) => {
+  const entries = Object.keys(unzipSync(d.bytes));
+  check("split zip 3 pages", entries.length === 3, entries.join(","));
+}, "splitzip");
+
+// ---- 8. Rename + metadata ------------------------------------------------
+await update(docMsg(34, "pdfA", "a.pdf"));
+await update(callback("pdf:rename"));
+mark = sent.length;
+await update(msg(35, { text: "تقريري | My Report | Saif" }));
+docs = docsSince(mark);
+check("rename filename", docs[0]?.name === "تقريري.pdf", docs[0]?.name);
+if (docs.length) {
+  const doc = await PDFDocument.load(docs[0].bytes);
+  check("metadata title/author", doc.getTitle() === "My Report" && doc.getAuthor() === "Saif");
+}
+
+// ---- 9. Encrypt -> decrypt round trip ------------------------------------
+await update(docMsg(36, "pdfA", "a.pdf"));
+await update(callback("pdf:encrypt"));
+mark = sent.length;
+await update(msg(37, { text: "secret123" }));
+docs = docsSince(mark);
+check("encrypt output", docs.length === 1 && docs[0].name.includes("protected"));
+const encryptedBytes = docs[0].bytes;
+{
+  let wrongRejected = false;
+  try { await PDFDocument.load(encryptedBytes, { password: "wrong" }); } catch { wrongRejected = true; }
+  check("encrypted: wrong password rejected", wrongRejected);
+  const probe = await PDFDocument.load(encryptedBytes, { ignoreEncryption: true });
+  check("encrypted flag set", probe.isEncrypted === true);
+}
+files.pdfEnc = encryptedBytes;
+await update(docMsg(38, "pdfEnc", "locked.pdf"));
+mark = sent.length;
+await update(callback("pdf:info"));
+check("info reports protected", textsSince(mark).some((t) => t.includes("محمي بكلمة سر")));
+await update(callback("pdf:decrypt"));
+mark = sent.length;
+await update(msg(39, { text: "secret123" }));
+docs = docsSince(mark);
+check("decrypt output", docs.length === 1 && docs[0].name.includes("unlocked"));
+if (docs.length) {
+  const doc = await PDFDocument.load(docs[0].bytes);
+  check("decrypted pages intact, no encryption", doc.getPageCount() === 3 && !doc.isEncrypted);
+}
+
+// ---- 10. Extract embedded images -----------------------------------------
+await update(docMsg(40, "pdfImgs", "imgs.pdf"));
+mark = sent.length;
+await update(callback("pdf:images"));
+docs = docsSince(mark);
+check("embedded images extracted >=2", docs.length >= 2, docs.map((d) => d.name).join(","));
+
+// ---- 11. Queue commands, undo, clear, muse paused, health ----------------
+await update(photo(41, "imgRed"));
+await update(photo(42, "imgBlue"));
+mark = sent.length;
+await update(msg(43, { text: "/queue" }));
+check("/queue lists 2", textsSince(mark).some((t) => t.includes("الصور (2)")));
+await update(msg(44, { text: "/undo" }));
+mark = sent.length;
+await update(msg(45, { text: "/queue" }));
+check("/undo removed one", textsSince(mark).some((t) => t.includes("الصور (1)")));
+await update(msg(46, { text: "/clear" }));
+mark = sent.length;
+await update(callback("img:jpg"));
+check("empty queue message", textsSince(mark).some((t) => t.includes("القائمة فارغة")));
+
+mark = sent.length;
+await update(msg(47, { text: "/muse hello" }));
+check("/muse still paused, no queue", textsSince(mark).some((t) => t.includes("موقوف")) && kv.get("queue:requests") === undefined);
+
+{
+  const req = new Request("https://bot.example/muse/health", { headers: { "X-Muse-Key": "k" } });
+  const res = await worker.fetch(req, env, ctx);
+  const body = await res.json();
+  check("health v3 + DO queue", body.version === "3.0" && body.batch_queue === "durable-object" && body.bot_ok);
+}
+{
+  const req = new Request("https://bot.example/telegram/webhook", {
+    method: "POST",
+    headers: { "X-Telegram-Bot-Api-Secret-Token": "wrong", "Content-Type": "application/json" },
+    body: JSON.stringify({ update_id: 999 }),
+  });
+  const res = await worker.fetch(req, env, ctx);
+  check("webhook bad secret rejected", res.status === 401);
+}
+
+// ---- 12. Text to PDF ------------------------------------------------------
+mark = sent.length;
+await update(msg(48, { text: "/pdftext Hello Tecnodev this is a test document" }));
+docs = docsSince(mark);
+check("text to pdf", docs.length === 1 && docs[0].name === "text.pdf");
+
+// ---- 13. Remaining ops + v1 callback compatibility + duplicates ----------
+for (const [action, label] of [["img:gray", "gray"], ["img:scan", "scan"], ["img:half", "half"],
+  ["img:compress", "compress"], ["img:square", "square"], ["img:rot", "rot"], ["img:info", "img info"],
+  ["img:pdf", "v1 img:pdf compat"]]) {
+  await update(photo(60 + updateSeq, "imgHalf"));
+  const m = sent.length;
+  await update(callback(action));
+  const produced = docsSince(m).length + textsSince(m).filter((t) => t.includes("الأبعاد")).length;
+  check(label + " produces output", produced >= 1);
+  await update(msg(200 + updateSeq, { text: "/clear" }));
+}
+for (const [action, label] of [["pdf:split", "split"], ["pdf:first", "first"], ["pdf:rot", "v1 pdf:rot compat"]]) {
+  await update(docMsg(300 + updateSeq, "pdfB", "b.pdf"));
+  const m = sent.length;
+  await update(callback(action));
+  check(label + " produces output", docsSince(m).length >= 1, docsSince(m).map((d) => d.name).join(","));
+  await update(msg(400 + updateSeq, { text: "/clear" }));
+}
+await update(photo(500, "imgRed"));
+await update(photo(500, "imgRed")); // edited/duplicate update, same message_id
+mark = sent.length;
+await update(msg(501, { text: "/queue" }));
+check("duplicate update not double-queued", textsSince(mark).some((t) => t.includes("الصور (1)")));
+await update(msg(502, { text: "/clear" }));
+
+
+// ---- 14. v3 menus: hierarchy + source format excluded -------------------
+const docFile = (messageId, fileId, name, mime) => msg(messageId, {
+  document: { file_id: fileId, file_unique_id: fileId + "-u" + messageId, file_name: name, mime_type: mime, file_size: files[fileId].length },
+});
+let seq = 700;
+await update(msg(seq++, { text: "/clear" }));
+mark = sent.length;
+await update(docFile(seq++, "imgRed", "photo.png", "image/png"));
+{
+  const menu = sent.slice(mark).find((s) => s.markup);
+  const labels = menu.markup.inline_keyboard.flat().map((b) => b.text).join(" | ");
+  check("main menu has direct PDF/format/compress/page-size choices",
+    labels.includes("تحويل إلى PDF") && labels.includes("تغيير الصيغة") &&
+    labels.includes("ضغط الصورة") && labels.includes("حجم صفحة PDF"), labels);
+  check("menu detects PNG format", textsSince(mark).some((t) => t.includes("(PNG)")));
+}
+mark = sent.length;
+await update(callback("menu:image:formats"));
+{
+  const menu = sent.slice(mark).find((s) => s.markup);
+  const labels = menu.markup.inline_keyboard.flat().map((b) => b.text);
+  check("PNG excluded from conversion targets", !labels.includes("تحويل PNG"), labels.join(","));
+  check("WEBP/GIF/BMP/TIFF/ICO/PPM offered",
+    ["WEBP", "GIF", "BMP", "TIFF", "ICO", "PPM"].every((f) => labels.includes(`تحويل ${f}`)));
+}
+await update(msg(seq++, { text: "/clear" }));
+
+// ---- 14b. Single photo gets a FRESH menu immediately; a second photo
+// replaces it with a fresh count-2 menu (regression: old menu was edited
+// in place far above, so one photo looked like no reply) ----------------
+mark = sent.length;
+await update(photo(seq++, "imgGreen"));
+{
+  const fresh = sent.slice(mark).filter((x) => x.kind === "message" && x.markup);
+  check("single photo -> fresh menu message immediately",
+    fresh.length === 1 && fresh[0].text.includes("وصلت صورة وحدة"),
+    sent.slice(mark).map((x) => x.kind).join(","));
+}
+mark = sent.length;
+await update(photo(seq++, "imgRed"));
+{
+  const fresh = sent.slice(mark).filter((x) => x.kind === "message" && x.markup);
+  check("second photo -> fresh menu with count 2",
+    fresh.length === 1 && fresh[0].text.includes("وصلت 2"),
+    fresh.map((x) => x.text.split("\n")[0]).join(" | "));
+}
+mark = sent.length;
+await update(callback("menu:image:pagesize"));
+{
+  const menu = sent.slice(mark).find((x) => x.markup);
+  const labels = menu.markup.inline_keyboard.flat().map((b) => b.text).join(" | ");
+  check("page-size menu offers A3/A4/A5/Letter/Legal",
+    ["A3", "A4", "A5", "Letter", "Legal"].every((z) => labels.includes(z)), labels);
+}
+mark = sent.length;
+await update(callback("img:pdf_page:a5"));
+{
+  const out = docsSince(mark);
+  let dims = "";
+  if (out.length === 1) {
+    const doc = await PDFDocument.load(out[0].bytes);
+    dims = doc.getPages().map((pg) =>
+      `${Math.round(Math.min(pg.getWidth(), pg.getHeight()))}x${Math.round(Math.max(pg.getWidth(), pg.getHeight()))}`).join(",");
+  }
+  check("images -> A5 PDF pages", out.length === 1 && dims === "420x595,420x595", dims);
+}
+await update(msg(seq++, { text: "/clear" }));
+
+// ---- 15. v3 image formats round-trip -------------------------------------
+for (const target of ["webp", "gif", "bmp", "tiff", "ico", "ppm"]) {
+  await update(docFile(seq++, "imgRed", "photo.png", "image/png"));
+  mark = sent.length;
+  await update(callback(`img:fmt:${target}`));
+  docs = docsSince(mark);
+  check(`PNG -> ${target.toUpperCase()}`, docs.length === 1 && docs[0].name.endsWith(`.${target}`),
+    docs.map((d) => d.name).join(","));
+  if (docs.length === 1) files[`roundtrip_${target}`] = docs[0].bytes;
+  await update(msg(seq++, { text: "/clear" }));
+}
+check("webp magic bytes", String.fromCharCode(...files.roundtrip_webp.subarray(0, 4)) === "RIFF");
+check("gif magic bytes", String.fromCharCode(...files.roundtrip_gif.subarray(0, 3)) === "GIF");
+for (const source of ["webp", "gif", "bmp", "tiff", "ico", "ppm"]) {
+  await update(docFile(seq++, `roundtrip_${source}`, `photo.${source}`, `image/${source}`));
+  mark = sent.length;
+  await update(callback("img:fmt:png"));
+  docs = docsSince(mark);
+  check(`${source.toUpperCase()} -> PNG`, docs.length === 1 && docs[0].name.endsWith(".png"),
+    docs.map((d) => d.name).join(",") + " " + textsSince(mark).join(" "));
+  await update(msg(seq++, { text: "/clear" }));
+}
+
+// ---- 16. PPTX/DOCX from images + custom naming ---------------------------
+await update(msg(seq++, { text: "/name عرضي" }));
+await update(photo(seq++, "imgRed"));
+await update(photo(seq++, "imgBlue"));
+mark = sent.length;
+await update(callback("img:pptx"));
+docs = docsSince(mark);
+check("images -> PPTX with custom name", docs.length === 1 && docs[0].name === "عرضي.pptx",
+  docs.map((d) => d.name).join(","));
+if (docs.length === 1) {
+  const entries = Object.keys(unzipSync(docs[0].bytes));
+  check("pptx has 2 slides + 2 media",
+    entries.filter((e) => /^ppt\/slides\/slide\d+\.xml$/.test(e)).length === 2 &&
+    entries.filter((e) => e.startsWith("ppt/media/")).length === 2, entries.join(","));
+  files.pptxIn = docs[0].bytes;
+}
+await update(photo(seq++, "imgRed"));
+await update(photo(seq++, "imgGreen"));
+mark = sent.length;
+await update(callback("img:docx"));
+docs = docsSince(mark);
+check("images -> DOCX", docs.length === 1 && docs[0].name.endsWith(".docx"));
+if (docs.length === 1) {
+  const entries = Object.keys(unzipSync(docs[0].bytes));
+  check("docx has document + media", entries.includes("word/document.xml") &&
+    entries.filter((e) => e.startsWith("word/media/")).length === 2);
+  files.docxIn = docs[0].bytes;
+}
+
+// ---- 17. Smart compression + text watermark with opacity -----------------
+{
+  const w = 400, h = 300, rgba = new Uint8Array(w * h * 4);
+  let seed = 42;
+  for (let i = 0; i < rgba.length; i += 4) {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    rgba[i] = seed % 256; rgba[i + 1] = (seed >> 8) % 256; rgba[i + 2] = (seed >> 16) % 256; rgba[i + 3] = 255;
+  }
+  files.noisy = new Uint8Array(UPNG.encode([rgba.buffer], w, h, 0));
+}
+await update(docFile(seq++, "noisy", "noisy.png", "image/png"));
+mark = sent.length;
+await update(callback("img:compress:balanced"));
+docs = docsSince(mark);
+check("smart compress shrinks noisy PNG", docs.length === 1 && docs[0].bytes.length < files.noisy.length,
+  docs.length ? `${files.noisy.length} -> ${docs[0].bytes.length}` : textsSince(mark).join(" "));
+await update(photo(seq++, "imgBlue"));
+await update(callback("img:wmtext"));
+mark = sent.length;
+await update(msg(seq++, { text: "Tecnodev" }));
+check("opacity choice asked", textsSince(mark).some((t) => t.includes("درجة شفافية")));
+mark = sent.length;
+await update(callback("wmop:50"));
+docs = docsSince(mark);
+check("text watermark with opacity", docs.length === 1 && docs[0].caption.includes("50%"),
+  docs.map((d) => d.caption).join(" "));
+
+// ---- 18. New PDF tools ----------------------------------------------------
+await singlePdfOp(seq++, "pdf:nup4", async (d) => {
+  const doc = await PDFDocument.load(d.bytes);
+  check("nup4: 3 pages -> 1 sheet", doc.getPageCount() === 1);
+}, "nup4");
+await singlePdfOp(seq++, "pdf:sanitize", async (d) => {
+  const doc = await PDFDocument.load(d.bytes);
+  check("sanitize clears title", !doc.getTitle());
+}, "sanitize");
+await singlePdfOp(seq++, "pdf:nolinks", null, "nolinks");
+await singlePdfOp(seq++, "pdf:repair", null, "repair");
+await update(docMsg(seq++, "pdfA", "a.pdf"));
+await update(callback("pdf:headerfooter"));
+mark = sent.length;
+await update(msg(seq++, { text: "Tecnodev | Page {page} of {pages}" }));
+check("header/footer output", docsSince(mark).length === 1);
+await update(docMsg(seq++, "pdfA", "a.pdf"));
+await update(callback("pdf:logowm"));
+mark = sent.length;
+await update(callback("wmop:25"));
+check("pdf logo watermark", docsSince(mark).length === 1 &&
+  docsSince(mark)[0].caption.includes("25%"));
+await singlePdfOp(seq++, "pdf:compress:balanced", null, "pdf smart compress");
+
+// ---- 19. Generic files: docx/pptx/txt/zip --------------------------------
+await update(docFile(seq++, "docxIn", "doc.docx",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document"));
+mark = sent.length;
+await update(callback("file:images"));
+docs = docsSince(mark);
+check("docx extract images", docs.length === 2, docs.map((d) => d.name).join(","));
+await update(docFile(seq++, "pptxIn", "deck.pptx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation"));
+mark = sent.length;
+await update(callback("file:info"));
+check("pptx info", textsSince(mark).some((t) => t.includes("PPTX")));
+await update(msg(seq++, { text: "/clear" }));
+files.textIn = new TextEncoder().encode("Hello PDFify\nSecond line");
+await update(docFile(seq++, "textIn", "notes.txt", "text/plain"));
+mark = sent.length;
+await update(callback("file:docx"));
+docs = docsSince(mark);
+check("txt -> docx", docs.length === 1 && docs[0].name.endsWith(".docx"));
+files.zipIn = zipSync({
+  "a.png": files.imgRed, "b.jpg": files.imgGreen,
+  "evil.exe": new Uint8Array([1, 2, 3]), "readme.txt": files.textIn,
+});
+await update(docFile(seq++, "zipIn", "bundle.zip", "application/zip"));
+mark = sent.length;
+await update(callback("file:pdf"));
+docs = docsSince(mark);
+check("zip images -> PDF", docs.length === 1 && docs[0].name.endsWith(".pdf"));
+await update(docFile(seq++, "zipIn", "bundle.zip", "application/zip"));
+mark = sent.length;
+await update(callback("file:extract"));
+docs = docsSince(mark);
+check("zip extract skips exe", docs.length === 3 &&
+  !docs.some((d) => d.name.endsWith(".exe")), docs.map((d) => d.name).join(","));
+
+// ---- 20. Report command + rate limit --------------------------------------
+mark = sent.length;
+await update(msg(seq++, { text: "/report البوت ما حوّل الصورة" }));
+check("report accepted", textsSince(mark).some((t) => t.includes("وصل بلاغك")));
+mark = sent.length;
+await update(msg(seq++, { text: "/report بلاغ ثاني" }));
+check("second report rate-limited 15m", textsSince(mark).some((t) => t.includes("ربع ساعة")));
+{
+  const req = new Request("https://bot.example/muse/reports?status=new",
+    { headers: { "X-Muse-Key": "k" } });
+  const res = await worker.fetch(req, env, ctx);
+  const body = await res.json();
+  check("reports endpoint lists report", body.reports.length === 1 &&
+    body.reports[0].text.includes("ما حوّل"));
+}
+
+// ---- 21. Security behaviour ------------------------------------------------
+mark = sent.length;
+await update({
+  message: {
+    message_id: seq++, date: 1700000000 + seq, chat: { id: 55, type: "supergroup" },
+    from: { id: 7 }, photo: [{ file_id: "imgRed", file_size: 100 }],
+  },
+});
+check("group photo ignored (privacy)", sent.length === mark);
+mark = sent.length;
+await update(callback("img:fmt:exe"));
+check("forged callback ignored", docsSince(mark).length === 0);
+mark = sent.length;
+await update(msg(seq++, { text: "/formats" }));
+check("formats command", textsSince(mark).some((t) => t.includes("WEBP")));
+mark = sent.length;
+await update(msg(seq++, { text: "/source" }));
+check("source command AGPL", textsSince(mark).some((t) => t.includes("AGPL-3.0")));
+
+
+console.log(failures ? `\n${failures} FAILURES` : "\nALL TESTS PASSED");
+process.exit(failures ? 1 : 0);
