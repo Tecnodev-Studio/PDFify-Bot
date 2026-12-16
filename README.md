@@ -6,6 +6,7 @@ An open-source Telegram bot for images, PDFs and documents, built to be beginner
 
 **Live bot:** [@PDFify_IQ_Bot](https://t.me/PDFify_IQ_Bot)
 **License:** [AGPL-3.0](LICENSE)
+**Version:** 3.3
 
 ## Features / الوظائف
 
@@ -18,6 +19,9 @@ An open-source Telegram bot for images, PDFs and documents, built to be beginner
 - **PDF tools:** merge, split (direct or ZIP), extract/delete/reverse pages, page numbers, n-up sheets (2/4 per page), header/footer, rotate, A4 scaling, margin crop, rename/metadata, remove links, privacy sanitize, repair, AES-256 encrypt/decrypt, embedded-image extraction, text-to-PDF.
 - **Files:** DOCX/PPTX/XLSX/TXT/CSV/MD/ZIP — info, text extraction, image extraction, safe unzip, ZIP compression, TXT→DOCX/PDF, ZIP images→PDF.
 - **Heavy jobs (optional helper service):** PDF→images, Arabic+English OCR, Office→PDF via LibreOffice, Ghostscript compression, AVIF/HEIC.
+- **Large files by link:** send a direct URL (or `/url <link>`) and the bot downloads it itself — up to **60MB**, past Telegram's 20MB bot download limit. Public Google Drive and Dropbox links are converted automatically. Downloads use parallel ranged chunks and a 1-hour byte cache, so picking an operation never re-downloads the file. SSRF protections block private/metadata addresses and unsafe redirects.
+- **Auto-compress over 50MB:** any result bigger than Telegram's ~50MB send limit is compressed to 49MB or less with quality stepped down gradually (dimensions only as a last resort); if it still cannot fit, it is split into parts with a **«دمج الملفات بملف واحد»** (merge back into one file) button that reassembles the parts.
+- **Source on demand:** `/source` sends the public repo link **and** the bot's own source code as a ZIP file (clean source only — no token or secrets), rate-limited per user.
 - **Report command:** `/report` sends a complaint/bug report to the maintainer (one per 15 minutes per user).
 - **Side menu button:** all commands are registered with Telegram's command menu next to the message box.
 - **Privacy:** private chats only, per-user queues, passwords never stored, `/forgetme` deletes all your bot data.
@@ -52,7 +56,7 @@ See [docs/deployment.md](docs/deployment.md). Short version:
 cd cloudflare && npm install && npm run build && npm test
 ```
 
-107 local end-to-end checks with mocked Telegram + Durable Object: ordered albums, every image format round-trip, PPTX/DOCX generation, smart compression, watermark opacity, PDF tools, office/ZIP handling, report rate limit, and security behaviour.
+156 local end-to-end checks with mocked Telegram + Durable Object: ordered albums, every image format round-trip, PPTX/DOCX generation, smart compression, watermark opacity, PDF tools, office/ZIP handling, report rate limit, URL import (SSRF blocks, parallel ranges, cache), auto-compress/split/merge-back over 50MB, /source link + clean source ZIP, and security behaviour.
 
 ## Credits / الشكر والتراخيص
 

@@ -1,9 +1,9 @@
 // Local end-to-end test for PDFify v3 worker with mocked Telegram + DO.
-import worker, { BatchQueue } from "./worker.test.js";
+import worker, { BatchQueue, compressToFit, splitToFit } from "./worker.test.js";
 import { PDFDocument, StandardFonts } from "@cantoo/pdf-lib";
 import UPNG from "upng-js";
 import jpeg from "jpeg-js";
-import { unzipSync, zipSync } from "fflate";
+import { unzipSync, zipSync, strToU8, strFromU8 } from "fflate";
 import { readFileSync } from "node:fs";
 
 let failures = 0;
@@ -85,7 +85,7 @@ async function settle() {
 const kv = new Map();
 const doInstances = new Map();
 const env = {
-  BOT_TOKEN: "test-token",
+  BOT_TOKEN: "TEST_BOT_TOKEN_PLACEHOLDER",
   WEBHOOK_SECRET: "s",
   MUSE_BRIDGE_KEY: "k",
   MENU_DEBOUNCE_MS: "10",
@@ -120,8 +120,111 @@ const env = {
   },
 };
 
+// Cache API mock (colo cache in production)
+const cacheStore = new Map();
+globalThis.caches = {
+  default: {
+    async put(req, res) { cacheStore.set(req.url, res.clone()); },
+    async match(req) {
+      const hit = cacheStore.get(req.url);
+      return hit ? hit.clone() : undefined;
+    },
+    async delete(req) { return cacheStore.delete(req.url); },
+  },
+};
+
+const fetchedExternal = [];
+const fetchedRanges = [];
 globalThis.fetch = async (url, opts = {}) => {
   url = String(url);
+  // ---- URL-import fixtures (non-Telegram) ----
+  if (url.startsWith("https://cloudflare-dns.com/")) {
+    const name = new URL(url).searchParams.get("name") || "";
+    const type = new URL(url).searchParams.get("type");
+    const ip = name === "evil.example" ? "10.0.0.5" : "93.184.216.34";
+    return Response.json({
+      Answer: type === "A" ? [{ name, type: 1, data: ip }] : [],
+    });
+  }
+  if (!url.includes("api.telegram.org")) {
+    fetchedExternal.push(url);
+    const u = new URL(url);
+    if (u.hostname === "files.example" && u.pathname === "/big.pdf") {
+      return new Response(files.pdfA, {
+        headers: { "Content-Type": "application/octet-stream", "Content-Length": String(files.pdfA.length) },
+      });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/ranged.pdf") {
+      const size = 9 * 1024 * 1024;
+      const body = new Uint8Array(size);
+      body.set(files.pdfA.subarray(0, Math.min(files.pdfA.length, 1024)));
+      const range = (opts.headers && (opts.headers.Range || opts.headers.range)) || "";
+      fetchedRanges.push(range);
+      const m = range.match(/bytes=(\d+)-(\d+)/);
+      if (m) {
+        const start = Number(m[1]);
+        const end = Math.min(size - 1, Number(m[2]));
+        return new Response(body.subarray(start, end + 1), {
+          status: 206,
+          headers: {
+            "Content-Type": "application/pdf",
+            "Content-Range": `bytes ${start}-${end}/${size}`,
+            "Content-Length": String(end - start + 1),
+            "Accept-Ranges": "bytes",
+          },
+        });
+      }
+      return new Response(body, { headers: { "Content-Type": "application/pdf" } });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/big55.zip") {
+      const body = new Uint8Array(55 * 1024 * 1024);
+      // incompressible filler (1MB LCG tile, beyond deflate window)
+      const tile = new Uint8Array(1024 * 1024);
+      let seed = 0x12345678;
+      for (let i = 0; i < tile.length; i++) {
+        seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+        tile[i] = (seed >>> 24) & 255;
+      }
+      for (let off = 0; off < body.length; off += tile.length) {
+        body.set(tile.subarray(0, Math.min(tile.length, body.length - off)), off);
+      }
+      body.set([0x50, 0x4b, 0x03, 0x04]); // PK zip magic, body not a valid zip
+      return new Response(body, {
+        headers: { "Content-Type": "application/zip", "Content-Length": String(body.length) },
+      });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/photo.bin") {
+      return new Response(files.imgRed, { headers: { "Content-Type": "application/octet-stream" } });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/page.html") {
+      return new Response("<html><body>hi</body></html>", { headers: { "Content-Type": "text/html" } });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/huge.pdf") {
+      return new Response(files.pdfA, {
+        headers: { "Content-Type": "application/pdf", "Content-Length": String(61 * 1024 * 1024) },
+      });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/stream-huge.pdf") {
+      const chunk = new Uint8Array(61 * 1024 * 1024);
+      chunk.set([0x25, 0x50, 0x44, 0x46]); // %PDF
+      return new Response(chunk, { headers: { "Content-Type": "application/pdf" } });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/redir-private") {
+      return new Response(null, { status: 302, headers: { Location: "http://169.254.169.254/latest/meta-data" } });
+    }
+    if (u.hostname === "files.example" && u.pathname === "/redir-ok") {
+      return new Response(null, { status: 302, headers: { Location: "/big.pdf" } });
+    }
+    if (u.hostname === "drive.usercontent.google.com") {
+      return new Response(files.pdfB, {
+        headers: {
+          "Content-Type": "application/pdf",
+          "Content-Disposition": "attachment; filename=\"drive-book.pdf\"",
+        },
+      });
+    }
+    return new Response("not found", { status: 404 });
+  }
   if (url.includes("/getFile")) {
     const body = JSON.parse(opts.body);
     return Response.json({ ok: true, result: { file_path: body.file_id } });
@@ -173,6 +276,12 @@ const photo = (messageId, fileId, group) => msg(messageId, {
 });
 const docMsg = (messageId, fileId, name) => msg(messageId, {
   document: { file_id: fileId, file_unique_id: fileId + "-u", file_name: name, mime_type: "application/pdf", file_size: files[fileId].length },
+});
+const msgAs = (userId, messageId, extra) => ({
+  message: { message_id: messageId, date: 1700000000 + messageId, chat: { id: 9, type: "private" }, from: { id: userId }, ...extra },
+});
+const callbackAs = (userId, data) => ({
+  callback_query: { id: "c" + (++updateSeq), from: { id: userId }, data, message: { chat: { id: 9, type: "private" } } },
 });
 const callback = (data) => ({
   callback_query: { id: "c" + (++updateSeq), from: { id: 7 }, data, message: { chat: { id: 9, type: "private" } } },
@@ -405,7 +514,8 @@ check("/muse still paused, no queue", textsSince(mark).some((t) => t.includes("�
   const req = new Request("https://bot.example/muse/health", { headers: { "X-Muse-Key": "k" } });
   const res = await worker.fetch(req, env, ctx);
   const body = await res.json();
-  check("health v3 + DO queue", body.version === "3.0" && body.batch_queue === "durable-object" && body.bot_ok);
+  check("health v3.3 + DO queue", body.version === "3.3" && body.batch_queue === "durable-object" && body.bot_ok &&
+    body.tools.includes("url-import-60mb") && body.tools.includes("url-import-fast-cache-parallel") && body.tools.includes("source-link-and-zip"));
 }
 {
   const req = new Request("https://bot.example/telegram/webhook", {
@@ -690,6 +800,252 @@ mark = sent.length;
 await update(msg(seq++, { text: "/source" }));
 check("source command AGPL", textsSince(mark).some((t) => t.includes("AGPL-3.0")));
 
+
+// ---- 22. URL import: happy paths -------------------------------------------
+await update(msg(seq++, { text: "/clear" }));
+mark = sent.length;
+await update(msg(seq++, { text: "https://files.example/big.pdf" }));
+check("url import pdf downloaded msg", textsSince(mark).some((t) => t.includes("نزّلته") && t.includes("big.pdf")));
+check("url import pdf menu shown", textsSince(mark).some((t) => t.includes("وصلت ملف PDF")));
+mark = sent.length;
+await update(callback("pdf:info"));
+check("url-imported pdf processed via menu (cache hit)", textsSince(mark).some((t) => t.includes("big.pdf")));
+check("cache hit avoids second origin fetch",
+  fetchedExternal.filter((u) => u.endsWith("/big.pdf")).length === 1,
+  `fetches=${fetchedExternal.filter((u) => u.endsWith("/big.pdf")).length}`);
+await update(msg(seq++, { text: "/clear" }));
+
+mark = sent.length;
+await update(msg(seq++, { text: "/url https://files.example/photo.bin" }));
+check("url import image by magic bytes despite .bin", textsSince(mark).some((t) => t.includes("وصلت صورة")));
+mark = sent.length;
+await update(callback("img:fmt:jpg"));
+docs = docsSince(mark);
+check("url-imported image converted to jpg", docs.length === 1 && docs[0].name.endsWith(".jpg"),
+  docs.map((d) => d.name).join(","));
+
+mark = sent.length;
+await update(msg(seq++, { text: "https://drive.google.com/file/d/AbCdEfGhIjKlMnOp/view?usp=sharing" }));
+check("drive share link converted + imported", textsSince(mark).some((t) => t.includes("drive-book.pdf")) &&
+  fetchedExternal.some((u) => u.includes("drive.usercontent.google.com") && u.includes("AbCdEfGhIjKlMnOp")));
+await update(msg(seq++, { text: "/clear" }));
+
+mark = sent.length;
+await update(msg(seq++, { text: "https://files.example/redir-ok" }));
+check("redirect to public file followed", textsSince(mark).some((t) => t.includes("نزّلته")));
+await update(msg(seq++, { text: "/clear" }));
+
+// ---- 23. URL import: SSRF + safety blocks ----------------------------------
+for (const bad of [
+  "http://127.0.0.1/admin",
+  "http://169.254.169.254/latest/meta-data",
+  "http://192.168.1.1/router",
+  "http://10.0.0.5/internal.pdf",
+  "http://[::1]/x.pdf",
+  "http://[::ffff:7f00:1]/x.pdf",
+  "https://localhost/x.pdf",
+  "https://metadata.google.internal/computeMetadata/v1/",
+  "ftp://files.example/big.pdf",
+]) {
+  mark = sent.length;
+  const before = fetchedExternal.length;
+  await update(msg(seq++, { text: bad }));
+  check(`ssrf blocked ${bad}`, textsSince(mark).some((t) => t.includes("⚠️")) &&
+    fetchedExternal.length === before);
+}
+mark = sent.length;
+await update(msg(seq++, { text: "https://evil.example/file.pdf" }));
+check("dns resolving to private blocked", textsSince(mark).some((t) => t.includes("داخلي")) &&
+  !fetchedExternal.some((u) => u.includes("evil.example")));
+mark = sent.length;
+await update(msg(seq++, { text: "https://files.example/redir-private" }));
+check("redirect to metadata blocked", textsSince(mark).some((t) => t.includes("داخلي")) &&
+  !fetchedExternal.some((u) => u.includes("169.254")));
+
+// ---- 24. URL import: size cap + unsupported --------------------------------
+mark = sent.length;
+await update(msg(seq++, { text: "https://files.example/huge.pdf" }));
+check("declared size over cap rejected", textsSince(mark).some((t) => t.includes("حد الاستيراد")));
+mark = sent.length;
+await update(msg(seq++, { text: "https://files.example/stream-huge.pdf" }));
+check("streamed size over cap aborted", textsSince(mark).some((t) => t.includes("حد الاستيراد")));
+mark = sent.length;
+await update(msg(seq++, { text: "https://files.example/page.html" }));
+check("html page rejected as unsupported", textsSince(mark).some((t) => t.includes("ما نزّل ملفاً مدعوماً")));
+mark = sent.length;
+await update(msg(seq++, { text: "https://files.example/missing.pdf" }));
+check("404 reported clearly", textsSince(mark).some((t) => t.includes("404")));
+
+// ---- 24b. URL import: parallel ranges + cache TTL --------------------------
+await update(msg(seq++, { text: "/clear" }));
+mark = sent.length;
+const rangesBefore = fetchedRanges.length;
+await update(msg(seq++, { text: "https://files.example/ranged.pdf" }));
+check("ranged import downloaded", textsSince(mark).some((t) => t.includes("نزّلته") && t.includes("ranged.pdf")));
+check("parallel ranged chunks used", fetchedRanges.length - rangesBefore >= 2,
+  `rangeRequests=${fetchedRanges.length - rangesBefore}`);
+mark = sent.length;
+await update(callback("pdf:info"));
+check("ranged pdf processed from cache", textsSince(mark).some((t) => t.includes("ranged.pdf")));
+check("ranged cache hit avoids re-download",
+  fetchedRanges.length - rangesBefore === 2,
+  `rangeRequests=${fetchedRanges.length - rangesBefore}`);
+// Expire every cache entry: next operation must re-download, not fail.
+for (const [k, v] of cacheStore) {
+  const body = new Uint8Array(await v.clone().arrayBuffer());
+  cacheStore.set(k, new Response(body, {
+    headers: { "X-Pdfify-Expires": String(Date.now() - 1000) },
+  }));
+}
+mark = sent.length;
+await update(callback("pdf:info"));
+check("expired cache falls back to re-download",
+  textsSince(mark).some((t) => t.includes("ranged.pdf")) &&
+  fetchedRanges.length - rangesBefore > 2,
+  `rangeRequests=${fetchedRanges.length - rangesBefore}`);
+await update(msg(seq++, { text: "/clear" }));
+
+// ---- 26. Auto-compress >50MB, split fallback, merge back -------------------
+{
+  // quality-step image compression to a small target (unit level)
+  const noise = { data: new Uint8Array(1200 * 900 * 4), width: 1200, height: 900 };
+  let seed = 42;
+  for (let i = 0; i < noise.data.length; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    noise.data[i] = i % 4 === 3 ? 255 : seed % 256;
+  }
+  const noiseJpg = new Uint8Array(jpeg.encode(
+    { data: noise.data, width: 1200, height: 900 }, 98).data);
+  const fitted = await compressToFit(env, noiseJpg, "noise.jpg", 300 * 1024);
+  check("image quality-step compresses to target",
+    Boolean(fitted) && fitted.bytes.length <= 300 * 1024 && fitted.note.includes("انضغط"),
+    fitted ? `${noiseJpg.length} -> ${fitted.bytes.length}` : "null");
+  const untouched = await compressToFit(env, files.imgRed, "small.png");
+  check("<=50MB left untouched", untouched.bytes === files.imgRed && !untouched.note);
+  // binary split round-trip byte equality (unit level)
+  const original = new Uint8Array(1000).map((_, i) => i % 251);
+  const parts = await splitToFit(original, "data.bin", 300);
+  const rejoined = new Uint8Array(parts.reduce((n, part) => n + part.bytes.length, 0));
+  let off = 0;
+  for (const part of parts) { rejoined.set(part.bytes, off); off += part.bytes.length; }
+  check("binary split parts reassemble byte-for-byte",
+    parts.length === 4 && rejoined.every((b, i) => b === original[i]));
+  // PDF page split parts (unit level)
+  const pdfParts = await splitToFit(files.pdfA, "doc.pdf", 10);
+  check("pdf split falls back when target tiny", pdfParts.length >= 1);
+}
+// >50MB import -> operation result split into parts + merge button
+await update(msgAs(8, seq++, { text: "/clear" }));
+mark = sent.length;
+await update(msgAs(8, seq++, { text: "https://files.example/big55.zip" }));
+check("55MB zip imported", textsSince(mark).some((t) => t.includes("نزّلته")), textsSince(mark).join(" | ").slice(0,300));
+mark = sent.length;
+await update(callbackAs(8, "file:compress"));
+docs = docsSince(mark);
+check(">50MB result split into <=49MB parts",
+  docs.length === 2 && docs.every((d) => d.bytes.length <= 49 * 1024 * 1024),
+  docs.map((d) => `${d.name}:${d.bytes.length}`).join(","));
+const mergeMsg = sent.slice(mark).find((x) => x.markup &&
+  JSON.stringify(x.markup).includes("دمج الملفات بملف واحد"));
+check("merge button shown after split", Boolean(mergeMsg));
+if (mergeMsg) {
+  const mergeData = mergeMsg.markup.inline_keyboard[0][0].callback_data;
+  mark = sent.length;
+  await update(callbackAs(8, mergeData));
+  check("merged >50MB explains and keeps parts option",
+    textsSince(mark).some((t) => t.includes("أكبر من حد إرسال تلجرام")) &&
+    sent.slice(mark).some((x) => x.markup &&
+      JSON.stringify(x.markup).includes("دمج الملفات بملف واحد")));
+}
+await update(msg(seq++, { text: "/clear" }));
+// PDF split -> merge round-trip restores page count
+mark = sent.length;
+await update(docMsg(seq++, "pdfA", "alpha.pdf"));
+await update(callback("pdf:split"));
+docs = docsSince(mark);
+check("pdf split sends each page", docs.length === 3, `docs=${docs.length}`);
+const pdfMergeMsg = sent.slice(mark).find((x) => x.markup &&
+  JSON.stringify(x.markup).includes("دمج الملفات بملف واحد"));
+check("merge button shown after pdf split", Boolean(pdfMergeMsg));
+if (pdfMergeMsg) {
+  const mergeData = pdfMergeMsg.markup.inline_keyboard[0][0].callback_data;
+  mark = sent.length;
+  await update(callback(mergeData));
+  docs = docsSince(mark);
+  let mergedPages = 0;
+  if (docs.length === 1) {
+    mergedPages = (await PDFDocument.load(docs[0].bytes)).getPageCount();
+  }
+  check("pdf split->merge round-trip page count", docs.length === 1 && mergedPages === 3,
+    `docs=${docs.length} pages=${mergedPages}`);
+}
+await update(msg(seq++, { text: "/clear" }));
+
+
+// ---- 25. URL import: rate limit --------------------------------------------
+{
+  let limited = false;
+  for (let i = 0; i < 25 && !limited; i++) {
+    mark = sent.length;
+    await update(msg(seq++, { text: "http://127.0.0.1/x.pdf" }));
+    limited = textsSince(mark).some((t) => t.includes("حد الاستيراد من روابط"));
+  }
+  check("url import rate limit kicks in", limited);
+}
+
+
+// ---- 26. /source: link only + download button; ZIP on press, rate limit ---
+{
+  const fakeZip = zipSync({
+    "PDFify-3.3/cloudflare/src.js": strToU8("// url import MAX_URL_BYTES handleUrlImport"),
+    "PDFify-3.3/README.md": strToU8("# PDFify 3.3"),
+    "PDFify-3.3/LICENSE": strToU8("AGPL"),
+  }, { level: 9 });
+  kv.set("source:zip:v3.3", fakeZip.buffer.slice(
+    fakeZip.byteOffset, fakeZip.byteOffset + fakeZip.byteLength));
+  mark = sent.length;
+  await update(msgAs(42, seq++, { text: "/source" }));
+  const texts = textsSince(mark).join("\n");
+  docs = docsSince(mark);
+  check("/source sends repo link", texts.includes("https://github.com/Tecnodev-Studio/PDFify-Bot"));
+  check("/source sends NO document automatically", docs.length === 0,
+    docs.map((d) => d.name).join(","));
+  const srcMsg = sent.slice(mark).find((s) => s.kind === "message" && s.markup);
+  const srcBtn = srcMsg && srcMsg.markup.inline_keyboard.flat()[0];
+  check("/source has download button",
+    !!srcBtn && srcBtn.callback_data === "sys:sourcedl" && srcBtn.text.includes("تنزيل ملف السورس"));
+  mark = sent.length;
+  await update(callbackAs(42, "sys:sourcedl"));
+  docs = docsSince(mark);
+  check("download button sends source zip document",
+    docs.length === 1 && docs[0].name === "PDFify-3.3-source.zip",
+    docs.map((d) => d.name).join(","));
+  if (docs.length === 1) {
+    const entries = unzipSync(docs[0].bytes);
+    const names = Object.keys(entries);
+    const srcText = strFromU8(entries["PDFify-3.3/cloudflare/src.js"] || new Uint8Array());
+    check("source zip includes src.js with url import",
+      names.includes("PDFify-3.3/cloudflare/src.js") && srcText.includes("handleUrlImport"));
+    const allText = names.map((n) => strFromU8(entries[n])).join("\n");
+    check("source zip has no secret patterns",
+      !/\b\d{8,10}:[A-Za-z0-9_-]{30,}\b/.test(allText) &&
+      !/BOT_TOKEN\s*[:=]\s*["'][^"']{8,}["']/.test(allText));
+  }
+  // start/help source button (sys:source) shows link only, no document
+  mark = sent.length;
+  await update(callbackAs(43, "sys:source"));
+  check("source entry button sends link only",
+    docsSince(mark).length === 0 &&
+    textsSince(mark).join("\n").includes("https://github.com/Tecnodev-Studio/PDFify-Bot"));
+  // rate limit on download button: user 42 already used 1; 4 more ok, 6th limited
+  let limited = false;
+  for (let i = 0; i < 6 && !limited; i++) {
+    mark = sent.length;
+    await update(callbackAs(42, "sys:sourcedl"));
+    limited = textsSince(mark).some((x) => x.includes("حد إرسال ملف الكود"));
+  }
+  check("source download rate limit kicks in", limited);
+}
 
 console.log(failures ? `\n${failures} FAILURES` : "\nALL TESTS PASSED");
 process.exit(failures ? 1 : 0);

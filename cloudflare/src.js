@@ -48,6 +48,22 @@ const TG = "https://api.telegram.org";
 const MAX_IMAGES = 20;
 const MAX_PDFS = 10;
 const MAX_FILE_BYTES = 20 * 1024 * 1024;
+// URL import bypasses Telegram's 20MB bot download limit because the
+// Worker fetches the file itself; 60MB is the cap Workers memory allows
+// alongside PDF/image processing (128MB isolate limit).
+const MAX_URL_BYTES = 60 * 1024 * 1024;
+const URL_TIMEOUT_MS = 120 * 1000;
+const URL_MAX_REDIRECTS = 5;
+const URL_IMPORTS_PER_HOUR = 20;
+// Fast path: parallel ranged chunks + Cache API byte cache (R2 needs a
+// payment method to enable, so it is not used). Cache entries live 1h.
+const URL_CHUNK_BYTES = 6 * 1024 * 1024;
+const URL_PARALLEL = 6;
+const URL_RANGE_MIN_BYTES = 8 * 1024 * 1024;
+const URL_DNS_CACHE_MS = 5 * 60 * 1000;
+const URL_CACHE_TTL_S = 3600;
+// Telegram bot send limit is 50MB; target 49MB for safety margin.
+const TG_SEND_TARGET_BYTES = 49 * 1024 * 1024;
 const BATCH_TTL_MS = 24 * 3600 * 1000;
 const JOB_TTL_MS = 10 * 60 * 1000;
 const CLAIM_TTL_MS = 120 * 1000;
@@ -58,6 +74,12 @@ const MAX_DIMENSION = 12000;
 const MAX_PDF_PAGES = 500;
 const REPORT_COOLDOWN_MS = 15 * 60 * 1000;
 const SOURCE_URL = "https://github.com/Tecnodev-Studio/PDFify-Bot";
+const BOT_VERSION = "3.3";
+// Clean source ZIP (no tokens/secrets) uploaded to KV at deploy time by
+// make_source_zip.py; /source sends it as a Telegram document.
+const SOURCE_ZIP_KV_KEY = "source:zip:v3.3";
+const SOURCE_ZIP_NAME = "PDFify-3.3-source.zip";
+const SOURCE_SENDS_PER_HOUR = 5;
 const IMAGE_FORMATS = ["jpg", "png", "webp", "gif", "bmp", "tiff", "ico", "ppm"];
 const FILE_FORMATS = ["pdf", "pptx", "docx", "xlsx", "txt", "csv", "md", "zip", "svg", "heic", "avif"];
 
@@ -118,10 +140,46 @@ async function tgCall(env, method, payload) {
   return res.json();
 }
 
-async function sendText(env, chatId, text, replyTo) {
+async function sendText(env, chatId, text, replyTo, replyMarkup) {
   const payload = { chat_id: chatId, text: String(text).slice(0, 4096) };
   if (replyTo) payload.reply_to_message_id = replyTo;
+  if (replyMarkup) payload.reply_markup = replyMarkup;
   return tgCall(env, "sendMessage", payload);
+}
+
+// /source: send ONLY the public repo link plus a download button; the
+// clean source ZIP (stored in KV at deploy time, scanned for secrets
+// before packaging; never contains BOT_TOKEN or any secret) is sent
+// only when the user presses the button. Rate-limited per user.
+async function handleSource(env, chatId, userId) {
+  const link = env.SOURCE_URL || SOURCE_URL;
+  await sendText(env, chatId,
+    `PDFify بوت مفتوح المصدر بترخيص AGPL-3.0 (إصدار ${BOT_VERSION}).\nالكود كاملاً على GitHub: ${link}\n\nإذا تريد ملف الكود نفسه مضغوطاً (بدون أي توكن أو أسرار) اضغط الزر 👇`,
+    null, {
+      inline_keyboard: [[{ text: "📦 تنزيل ملف السورس", callback_data: "sys:sourcedl" }]],
+    });
+}
+
+async function handleSourceDownload(env, chatId, userId) {
+  const check = await storeCall(env, userId, "sourceCheck", {});
+  const link = env.SOURCE_URL || SOURCE_URL;
+  if (!check.allowed) {
+    await sendText(env, chatId,
+      `وصلت حد إرسال ملف الكود لهذه الساعة، جرّب بعد ${check.waitMinutes} دقيقة.\nوالكود كاملاً موجود بالرابط: ${link}`);
+    return;
+  }
+  let bytes = null;
+  try {
+    const raw = await env.QUEUE.get(SOURCE_ZIP_KV_KEY, { type: "arrayBuffer" });
+    if (raw) bytes = new Uint8Array(raw);
+  } catch { bytes = null; }
+  if (!bytes || !bytes.length) {
+    await sendText(env, chatId,
+      "ملف الكود غير متاح حالياً، بس الكود كاملاً موجود بالرابط أعلاه.");
+    return;
+  }
+  await sendDocumentRaw(env, chatId, bytes, SOURCE_ZIP_NAME,
+    `كود PDFify إصدار ${BOT_VERSION} — AGPL-3.0، بدون توكن أو أسرار. شغّل نسختك: شوف README وdocs/deployment.md داخل الملف.`);
 }
 
 async function downloadFile(env, fileId) {
@@ -134,10 +192,7 @@ async function downloadFile(env, fileId) {
   return bytes;
 }
 
-async function sendDocumentBytes(env, chatId, bytes, filename, caption) {
-  if (bytes.length > 49 * 1024 * 1024) {
-    throw new Error(`النتيجة ${fmtSize(bytes.length)} أكبر من حد إرسال تلجرام (50MB). جرّب ضغطاً أقوى أو قسّم الملفات`);
-  }
+async function sendDocumentRaw(env, chatId, bytes, filename, caption) {
   const form = new FormData();
   form.append("chat_id", String(chatId));
   if (caption) form.append("caption", caption.slice(0, 1024));
@@ -146,6 +201,252 @@ async function sendDocumentBytes(env, chatId, bytes, filename, caption) {
   const result = await res.json();
   if (!result.ok) throw new Error("sendDocument failed: " + (result.description || res.status));
   return result;
+}
+
+// Try to shrink bytes to <= TG_SEND_TARGET_BYTES preserving quality as
+// much as possible. Returns {bytes, filename, note} or null if it
+// cannot fit (caller then splits). Never upscales.
+async function compressToFit(env, bytes, filename, target = TG_SEND_TARGET_BYTES) {
+  if (bytes.length <= target) return { bytes, filename, note: null };
+  const format = magicFormat(bytes) || extOf(filename);
+  const base = filename.replace(/\.[^.]+$/, "");
+  let best = null;
+  const consider = (candidate, name, method) => {
+    if (candidate && candidate.length < bytes.length &&
+        (!best || candidate.length < best.bytes.length)) {
+      best = { bytes: candidate, filename: name, method };
+    }
+    return candidate && candidate.length <= target;
+  };
+  try {
+    if (format === "pdf") {
+      for (const [quality, maxDim] of [[88, 2400], [80, 1800], [68, 1200], [55, 900]]) {
+        const doc = await loadPdf(bytes, null);
+        await recompressPdfImages(doc, quality, maxDim);
+        const out = await doc.save({ useObjectStreams: true });
+        if (consider(out, filename, `ضغط صور PDF بجودة ${quality}`)) break;
+      }
+    } else if (["jpg", "png", "webp", "bmp", "tiff", "gif", "ico", "ppm"].includes(format)) {
+      const img = await decodeImageAsync(env, bytes);
+      const hasAlpha = (() => {
+        for (let i = 3; i < img.data.length; i += 16) if (img.data[i] < 250) return true;
+        return false;
+      })();
+      let fitted = false;
+      for (const quality of [92, 85, 78, 70, 62, 55]) {
+        const out = hasAlpha
+          ? await encodeWebpAsync(env, img, quality).catch(() => encodeJpg(img, quality))
+          : encodeJpg(img, quality);
+        const ext = hasAlpha && magicFormat(out) === "webp" ? "webp" : "jpg";
+        if (consider(out, `${base}.${ext}`, `إعادة ترميز الصورة بجودة ${quality}`)) {
+          fitted = true; break;
+        }
+      }
+      if (!fitted) {
+        for (const scale of [0.85, 0.7, 0.55, 0.4]) {
+          const resized = resizeBilinear(img, img.width * scale, img.height * scale);
+          const out = encodeJpg(resized, 70);
+          if (consider(out, `${base}.jpg`,
+              `تصغير الأبعاد إلى ${Math.round(scale * 100)}% مع جودة 70`)) break;
+        }
+      }
+    } else if (["zip", "docx", "pptx", "xlsx"].includes(format)) {
+      const entries = unzipSync(bytes);
+      const outEntries = {};
+      let mediaChanged = 0;
+      for (const [name, data] of Object.entries(entries)) {
+        const ext = extOf(name);
+        if (["jpg", "jpeg", "png"].includes(ext) && data.length > 200 * 1024) {
+          try {
+            const img = await decodeImageAsync(env, data);
+            let work = img;
+            const longest = Math.max(img.width, img.height);
+            if (longest > 1920) {
+              const scale = 1920 / longest;
+              work = resizeBilinear(img, img.width * scale, img.height * scale);
+            }
+            const out = encodeJpg(work, 80);
+            if (out.length < data.length) {
+              outEntries[name.replace(/\.[^.]+$/, ".jpg")] = out;
+              mediaChanged++;
+              continue;
+            }
+          } catch { /* keep original entry */ }
+        }
+        outEntries[name] = data;
+      }
+      const rezipped = zipSync(outEntries, { level: 9 });
+      consider(rezipped, filename,
+        mediaChanged ? `ضغط ${mediaChanged} صورة مضمّنة وإعادة ضغط الحزمة`
+                     : "إعادة ضغط الحزمة بأقوى مستوى");
+    }
+  } catch { /* fall through to split */ }
+  if (best && best.bytes.length <= target) {
+    return {
+      bytes: best.bytes, filename: best.filename,
+      note: `انضغط تلقائياً حتى يوصلك عبر تلجرام: ${fmtSize(bytes.length)} ← ${fmtSize(best.bytes.length)} (${best.method})`,
+    };
+  }
+  return null;
+}
+
+// Split into sendable parts. PDF splits by page groups when possible;
+// anything else splits into binary .partNNN chunks that reassemble
+// byte-for-byte. Returns [{bytes, filename, kind}] kind pdf|binary.
+async function splitToFit(bytes, filename, target = TG_SEND_TARGET_BYTES) {
+  const base = filename.replace(/\.[^.]+$/, "");
+  if ((magicFormat(bytes) || extOf(filename)) === "pdf") {
+    try {
+      const doc = await loadPdf(bytes, null);
+      const pages = doc.getPageCount();
+      if (pages > 1) {
+        const parts = [];
+        let group = [];
+        const flush = async () => {
+          if (!group.length) return;
+          const out = await copyToNew(doc, group);
+          parts.push(await out.save());
+          group = [];
+        };
+        for (let i = 0; i < pages; i++) {
+          group.push(i);
+          const probe = await copyToNew(doc, group);
+          const size = (await probe.save()).length;
+          if (size > target && group.length > 1) {
+            group.pop();
+            await flush();
+            group = [i];
+          }
+        }
+        await flush();
+        if (parts.length > 1 && parts.every((part) => part.length <= target)) {
+          return parts.map((part, i) => ({
+            bytes: part, kind: "pdf",
+            filename: `${base}-part${String(i + 1).padStart(2, "0")}.pdf`,
+          }));
+        }
+      }
+    } catch { /* binary split below */ }
+  }
+  const parts = [];
+  for (let offset = 0; offset < bytes.length; offset += target) {
+    parts.push({
+      bytes: bytes.slice(offset, offset + target), kind: "binary",
+      filename: `${filename}.part${String(parts.length + 1).padStart(3, "0")}`,
+    });
+  }
+  return parts;
+}
+
+// Cache split parts + manifest so «دمج الملفات بملف واحد» works for
+// URL_CACHE_TTL_S without re-upload. Returns merge id or null.
+async function storeSplitForMerge(userId, parts, originalName) {
+  if (userId === null || userId === undefined) return null;
+  try {
+    const id = [...crypto.getRandomValues(new Uint8Array(6))]
+      .map((b) => b.toString(16).padStart(2, "0")).join("");
+    for (let i = 0; i < parts.length; i++) {
+      const ok = await cachePutBytes(`merge:${userId}:${id}:part:${i}`, parts[i].bytes);
+      if (!ok) return null;
+    }
+    const manifest = textEncoder.encode(JSON.stringify({
+      originalName,
+      kind: parts[0].kind,
+      names: parts.map((part) => part.filename),
+      sizes: parts.map((part) => part.bytes.length),
+      created: Date.now(),
+    }));
+    const ok = await cachePutBytes(`merge:${userId}:${id}:manifest`, manifest);
+    return ok ? id : null;
+  } catch { return null; }
+}
+
+async function offerMergeButton(env, chatId, mergeId, text) {
+  if (!mergeId) return;
+  await tgCall(env, "sendMessage", {
+    chat_id: chatId,
+    text,
+    reply_markup: {
+      inline_keyboard: [[
+        { text: "دمج الملفات بملف واحد", callback_data: `merge:${mergeId}` },
+      ]],
+    },
+  }).catch(() => null);
+}
+
+// Send a result document, auto-compressing to <=49MB when needed and
+// splitting into parts (with a merge-back button) as last resort.
+async function sendDocumentBytes(env, chatId, bytes, filename, caption, userId = null) {
+  if (bytes.length <= TG_SEND_TARGET_BYTES) {
+    return sendDocumentRaw(env, chatId, bytes, filename, caption);
+  }
+  const fitted = await compressToFit(env, bytes, filename);
+  if (fitted) {
+    const note = fitted.note ? `\n${fitted.note}` : "";
+    return sendDocumentRaw(env, chatId, fitted.bytes, fitted.filename,
+      `${caption || ""}${note}`.trim());
+  }
+  const parts = await splitToFit(bytes, filename);
+  await sendText(env, chatId,
+    `النتيجة ${fmtSize(bytes.length)} أكبر من حد إرسال تلجرام (50MB) وما انضغطت كفاية، فقسّمتها إلى ${parts.length} أجزاء:`);
+  let last = null;
+  for (let i = 0; i < parts.length; i++) {
+    last = await sendDocumentRaw(env, chatId, parts[i].bytes, parts[i].filename,
+      `${caption || filename} — جزء ${i + 1} من ${parts.length}`);
+  }
+  const mergeId = await storeSplitForMerge(userId, parts, filename);
+  await offerMergeButton(env, chatId, mergeId,
+    `إذا تريد أرجع أدمج الأجزاء بملف واحد اضغط الزر (يبقى متاحاً ساعة وحدة):`);
+  return last;
+}
+
+// Merge previously split parts back into one file.
+async function handleMergeParts(env, chatId, userId, mergeId) {
+  const manifestBytes = await cacheGetBytes(`merge:${userId}:${mergeId}:manifest`);
+  if (!manifestBytes) {
+    await sendText(env, chatId,
+      "انتهت صلاحية الأجزاء المحفوظة (ساعة وحدة) أو ما لگيتها. أعد العملية من جديد أو أرسل الأجزاء للبوت.");
+    return;
+  }
+  const manifest = JSON.parse(new TextDecoder().decode(manifestBytes));
+  const parts = [];
+  for (let i = 0; i < manifest.names.length; i++) {
+    const part = await cacheGetBytes(`merge:${userId}:${mergeId}:part:${i}`);
+    if (!part || part.length !== manifest.sizes[i]) {
+      await sendText(env, chatId,
+        "انتهت صلاحية بعض الأجزاء المحفوظة. أعد العملية من جديد أو أرسل الأجزاء للبوت.");
+      return;
+    }
+    parts.push(part);
+  }
+  let merged;
+  if (manifest.kind === "pdf") {
+    const out = await PDFDocument.create();
+    for (const part of parts) {
+      const doc = await loadPdf(part, null);
+      const copied = await out.copyPages(doc, doc.getPageIndices());
+      for (const page of copied) out.addPage(page);
+    }
+    merged = await out.save({ useObjectStreams: true });
+  } else {
+    merged = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
+    let offset = 0;
+    for (const part of parts) { merged.set(part, offset); offset += part.length; }
+  }
+  if (merged.length <= TG_SEND_TARGET_BYTES) {
+    await sendDocumentRaw(env, chatId, merged, manifest.originalName,
+      `اندمجت الأجزاء بملف واحد ✅ (${fmtSize(merged.length)})`);
+    return;
+  }
+  const fitted = await compressToFit(env, merged, manifest.originalName);
+  if (fitted) {
+    await sendDocumentRaw(env, chatId, fitted.bytes, fitted.filename,
+      `اندمجت الأجزاء بملف واحد ✅\n${fitted.note || ""}`.trim());
+    return;
+  }
+  await sendText(env, chatId,
+    `الملف المدمج ${fmtSize(merged.length)} أكبر من حد إرسال تلجرام (50MB) وما انضغط كفاية، فالأجزاء اللي عندك هي الحل الأفضل. إذا تريد أعيد إرسالها أجزاء اضغط الزر:`);
+  await offerMergeButton(env, chatId, mergeId, "دمج الملفات بملف واحد");
 }
 
 function attachmentOf(message) {
@@ -188,7 +489,610 @@ function isImage(att) {
 }
 function isFile(att) {
   if (!att) return false;
+  if (/\.part\d{3}$/i.test(att.file_name || "")) return true;
   return FILE_FORMATS.includes(detectFormat(att)) && !isPdf(att);
+}
+
+// ------------------------------------------------------------- URL import
+// The user sends a direct link; the Worker downloads the file itself, so
+// files up to MAX_URL_BYTES work even though Telegram caps bot downloads
+// at 20MB. Downloaded bytes go to the colo Cache API for 1h (keyed by
+// user+URL+size) so running an operation does not re-download; on a
+// cache miss the URL is re-fetched. Downloads use parallel ranged
+// chunks when the origin supports them.
+//
+// SSRF defence, in layers: http/https only, no credentials, ports
+// 80/443/8080/8443 only, literal private/reserved IPs rejected, hostnames
+// resolved over DNS-over-HTTPS and rejected if any A/AAAA answer is
+// private/reserved, and every redirect hop re-validated the same way.
+// Workers cannot pin the resolved IP for the actual fetch, so a hostile
+// DNS server flipping answers between check and fetch (rebinding) is a
+// residual risk; Cloudflare's own fetch layer also refuses most
+// non-public destinations.
+
+class UrlImportError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.code = code;
+  }
+}
+
+function isPrivateIpv4(ip) {
+  const parts = ip.split(".").map(Number);
+  if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return true;
+  const [a, b, c] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;               // this-host, private, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true;               // CGNAT 100.64/10
+  if (a === 169 && b === 254) return true;                         // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;                // private 172.16/12
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;   // 192.0.0/24, TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true;              // 6to4 relay (deprecated)
+  if (a === 192 && b === 168) return true;                         // private
+  if (a === 198 && (b === 18 || b === 19)) return true;             // benchmarking 198.18/15
+  if (a === 198 && b === 51 && c === 100) return true;             // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true;               // TEST-NET-3
+  if (a >= 224) return true;                                       // multicast + reserved + broadcast
+  return false;
+}
+
+function expandIpv6(host) {
+  let h = host.replace(/^\[|\]$/g, "").toLowerCase().split("%")[0];
+  const v4 = h.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    const p = v4[1].split(".").map(Number);
+    h = h.slice(0, -v4[1].length) +
+      ((p[0] << 8) | p[1]).toString(16) + ":" + ((p[2] << 8) | p[3]).toString(16);
+  }
+  const halves = h.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  const groups = [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+  const nums = groups.map((g) => parseInt(g || "0", 16));
+  return nums.some((n) => Number.isNaN(n) || n < 0 || n > 0xffff) ? null : nums;
+}
+
+function isPrivateIpv6(host) {
+  const g = expandIpv6(host);
+  if (!g) return true;
+  if (g.every((n) => n === 0)) return true;                        // :: unspecified
+  if (g.slice(0, 7).every((n) => n === 0) && g[7] === 1) return true; // ::1 loopback
+  if (g[0] >= 0xfe80 && g[0] <= 0xfebf) return true;               // link-local fe80::/10
+  if ((g[0] & 0xfe00) === 0xfc00) return true;                     // unique-local fc00::/7
+  if ((g[0] & 0xff00) === 0xff00) return true;                     // multicast ff00::/8
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;             // documentation
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // discard 100::/64
+  // IPv4-mapped / translated: check the embedded IPv4.
+  if (g.slice(0, 5).every((n) => n === 0) && (g[5] === 0xffff || g[5] === 0)) {
+    return isPrivateIpv4(`${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`);
+  }
+  return false;
+}
+
+function isBlockedHost(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/\.$/, "");
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".localhost")) return true;
+  if (host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return true;
+  if (host === "metadata.google.internal" || host === "metadata.google") return true;
+  if (host.startsWith("[")) return isPrivateIpv6(host);
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host)) return isPrivateIpv4(host);
+  if (!host.includes(".")) return true; // single-label intranet names
+  return false;
+}
+
+// Resolve A/AAAA over Cloudflare DoH and reject if any answer is
+// private/reserved. Fail closed on DoH errors for names we cannot check.
+// A and AAAA run in parallel; validated hosts are cached briefly so
+// ranged chunks / redirects to the same host skip repeat DoH lookups.
+const dnsValidatedHosts = new Map();
+async function assertHostResolvesPublic(hostname, signal) {
+  const host = String(hostname).toLowerCase().replace(/\.$/, "");
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(host) || host.startsWith("[")) return; // literal already checked
+  const cachedUntil = dnsValidatedHosts.get(host);
+  if (cachedUntil && cachedUntil > Date.now()) return;
+  const lookup = async (type) => {
+    let res;
+    try {
+      res = await fetch(
+        `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=${type}`,
+        { headers: { Accept: "application/dns-json" }, signal });
+    } catch {
+      throw new UrlImportError("unreachable", "تعذر التحقق من عنوان الرابط، جرّب بعد شوية");
+    }
+    if (!res.ok) throw new UrlImportError("unreachable", "تعذر التحقق من عنوان الرابط، جرّب بعد شوية");
+    const data = await res.json().catch(() => null);
+    return ((data && data.Answer) || [])
+      .filter((a) => a.type === 1 || a.type === 28)
+      .map((a) => String(a.data));
+  };
+  const answers = (await Promise.all([lookup("A"), lookup("AAAA")])).flat();
+  if (!answers.length) {
+    throw new UrlImportError("unreachable", "هذا الرابط ما يوصل لملف (العنوان غير موجود)");
+  }
+  for (const ip of answers) {
+    const blocked = ip.includes(":") ? isPrivateIpv6(ip) : isPrivateIpv4(ip);
+    if (blocked) {
+      throw new UrlImportError("blocked", "هذا الرابط يشير لعنوان داخلي/خاص، وما أگدر أنزّل منه");
+    }
+  }
+  if (dnsValidatedHosts.size > 500) dnsValidatedHosts.clear();
+  dnsValidatedHosts.set(host, Date.now() + URL_DNS_CACHE_MS);
+}
+
+function validateImportUrl(raw) {
+  let url;
+  try { url = new URL(String(raw).trim()); } catch {
+    throw new UrlImportError("badurl", "هذا مو رابط صالح. أرسل رابطاً مباشراً يبدأ بـ https://");
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") {
+    throw new UrlImportError("blocked", "بس روابط http وhttps مدعومة");
+  }
+  if (url.username || url.password) {
+    throw new UrlImportError("blocked", "الروابط اللي بيها اسم مستخدم وكلمة سر غير مدعومة");
+  }
+  const port = url.port ? Number(url.port) : (url.protocol === "https:" ? 443 : 80);
+  if (![80, 443, 8080, 8443].includes(port)) {
+    throw new UrlImportError("blocked", "هذا المنفذ بالرابط غير مدعوم");
+  }
+  if (isBlockedHost(url.hostname)) {
+    throw new UrlImportError("blocked", "هذا الرابط يشير لعنوان داخلي/خاص، وما أگدر أنزّل منه");
+  }
+  return url;
+}
+
+// Turn common share links into direct-download links.
+function normalizeShareUrl(raw) {
+  let url;
+  try { url = new URL(String(raw).trim()); } catch { return raw; }
+  const host = url.hostname.toLowerCase();
+  if (host === "drive.google.com" || host === "docs.google.com") {
+    const fileMatch = url.pathname.match(/\/file\/d\/([A-Za-z0-9_-]{10,})/);
+    const docMatch = url.pathname.match(/\/(document|spreadsheets|presentation)\/d\/([A-Za-z0-9_-]{10,})/);
+    const idParam = url.searchParams.get("id");
+    const id = (fileMatch && fileMatch[1]) || (docMatch && docMatch[2]) ||
+      (idParam && /^[A-Za-z0-9_-]{10,}$/.test(idParam) ? idParam : null);
+    if (id && docMatch && !fileMatch) {
+      return `https://docs.google.com/${docMatch[1]}/d/${id}/export?format=pdf`;
+    }
+    if (id) {
+      return `https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t`;
+    }
+  }
+  if ((host === "www.dropbox.com" || host === "dropbox.com") && url.searchParams.get("dl") === "0") {
+    url.searchParams.set("dl", "1");
+    return url.toString();
+  }
+  return raw;
+}
+
+function fileNameFromResponse(url, headers, format) {
+  const disposition = headers.get("Content-Disposition") || "";
+  const star = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  const plain = disposition.match(/filename\s*=\s*"?([^";]+)"?/i);
+  let name = null;
+  if (star) { try { name = decodeURIComponent(star[1]); } catch { name = star[1]; } }
+  else if (plain) name = plain[1];
+  if (!name) {
+    const segment = url.pathname.split("/").filter(Boolean).pop();
+    if (segment) { try { name = decodeURIComponent(segment); } catch { name = segment; } }
+  }
+  name = sanitizeName(name || "", "");
+  if (!name || !extOf(name)) {
+    name = `${name || "file"}.${format || "bin"}`;
+  } else if (format && extOf(name) !== format) {
+    name = `${name.replace(/\.[^.]+$/, "")}.${format}`;
+  }
+  return name.slice(0, 100);
+}
+
+// Decide kind/format from magic bytes first, then content-type, then
+// extension. Returns null for anything the bot cannot process.
+function classifyDownload(bytes, contentType, url) {
+  const magic = magicFormat(bytes);
+  const mime = String(contentType || "").split(";")[0].trim().toLowerCase();
+  const ext = extOf(url.pathname.split("/").pop() || "");
+  if (magic === "pdf") return { kind: "pdf", format: "pdf" };
+  if (magic && IMAGE_FORMATS.includes(magic)) return { kind: "image", format: magic };
+  if (magic === "zip") {
+    // Office files are ZIP containers; keep their real type.
+    const office = ["docx", "pptx", "xlsx"].includes(ext) ? ext
+      : detectFormat({ mime_type: mime });
+    return { kind: "file", format: ["docx", "pptx", "xlsx"].includes(office) ? office : "zip" };
+  }
+  if (mime === "text/html" || mime === "application/xhtml+xml") return null;
+  const byMime = detectFormat({ mime_type: mime });
+  const format = byMime || ext;
+  if (!format) return null;
+  if (format === "pdf") return null; // claimed PDF but magic says otherwise
+  if (IMAGE_FORMATS.includes(format) || ["svg", "heic", "avif"].includes(format)) {
+    return { kind: "image", format };
+  }
+  if (FILE_FORMATS.includes(format)) return { kind: "file", format };
+  return null;
+}
+
+// Download a user-supplied URL with SSRF checks on every hop, a hard
+// size cap, parallel ranged chunks when the origin supports them, and
+// an overall timeout. onProgress(doneBytes, totalBytesOrNull) is
+// optional and already throttled by the caller.
+const URL_FETCH_HEADERS = {
+  "User-Agent": "PDFifyBot/3.3 (+https://github.com/Tecnodev-Studio/PDFify-Bot)",
+  Accept: "*/*",
+};
+
+function urlHttpError(status) {
+  return new UrlImportError("unreachable",
+    status === 404 ? "الملف غير موجود بهذا الرابط (404)"
+      : status === 401 || status === 403
+        ? "هذا الرابط يحتاج تسجيل دخول أو صلاحية، فما أگدر أنزّله. خلّي الملف عاماً وأرسل الرابط من جديد"
+        : `الموقع رد بخطأ ${status}، ما گدرت أنزّل الملف`);
+}
+
+function urlFetchFailure(e) {
+  if (e instanceof UrlImportError) return e;
+  if (e && e.name === "AbortError") {
+    return new UrlImportError("timeout", "طوّل التنزيل أكثر من اللازم وانقطع. جرّب رابطاً أسرع أو ملفاً أصغر");
+  }
+  return new UrlImportError("unreachable", "ما گدرت أوصل لهذا الرابط. تأكد إنه شغال ومباشر");
+}
+
+// One logical request: manual redirects, every hop re-validated
+// (scheme/port/host + public DNS) before it is fetched.
+async function fetchImportHop(startUrl, signal, extraHeaders = {}) {
+  let url = startUrl;
+  for (let hop = 0; hop <= URL_MAX_REDIRECTS; hop++) {
+    await assertHostResolvesPublic(url.hostname, signal);
+    let res;
+    try {
+      res = await fetch(url.toString(), {
+        redirect: "manual",
+        signal,
+        headers: { ...URL_FETCH_HEADERS, ...extraHeaders },
+        cf: { cacheTtl: 0, cacheEverything: false },
+      });
+    } catch (e) {
+      throw urlFetchFailure(e);
+    }
+    if ([301, 302, 303, 307, 308].includes(res.status)) {
+      const location = res.headers.get("Location");
+      try { await res.body?.cancel(); } catch { /* ignore */ }
+      if (!location) throw new UrlImportError("unreachable", "الرابط يحوّل لمكان غير واضح");
+      if (hop === URL_MAX_REDIRECTS) {
+        throw new UrlImportError("unreachable", "الرابط يحوّل مرات كثيرة، أرسل الرابط المباشر للملف");
+      }
+      url = validateImportUrl(new URL(location, url).toString());
+      continue;
+    }
+    return { res, url };
+  }
+  throw new UrlImportError("unreachable", "الرابط يحوّل مرات كثيرة، أرسل الرابط المباشر للملف");
+}
+
+// Stream a body with a hard cap; preallocates when length is known so
+// there is no extra concat copy.
+async function readBodyCapped(res, signal, declared, onProgress) {
+  const known = declared > 0 ? declared : 0;
+  if (known > MAX_URL_BYTES) {
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    throw new UrlImportError("toolarge",
+      `الملف ${fmtSize(known)}، وحد الاستيراد من رابط ${fmtSize(MAX_URL_BYTES)}`);
+  }
+  if (!res.body || !res.body.getReader) {
+    const buf = new Uint8Array(await res.arrayBuffer());
+    if (buf.length > MAX_URL_BYTES) {
+      throw new UrlImportError("toolarge",
+        `الملف أكبر من حد الاستيراد من رابط (${fmtSize(MAX_URL_BYTES)})`);
+    }
+    if (onProgress) onProgress(buf.length, buf.length);
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const out = known ? new Uint8Array(known) : null;
+  const chunks = out ? null : [];
+  let total = 0;
+  for (;;) {
+    let chunk;
+    try { chunk = await reader.read(); } catch (e) { throw urlFetchFailure(e); }
+    if (chunk.done) break;
+    total += chunk.value.length;
+    if (total > MAX_URL_BYTES || (out && total > out.length)) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      throw new UrlImportError("toolarge",
+        `الملف أكبر من حد الاستيراد من رابط (${fmtSize(MAX_URL_BYTES)})`);
+    }
+    if (out) out.set(chunk.value, total - chunk.value.length);
+    else chunks.push(chunk.value);
+    if (onProgress) onProgress(total, known || null);
+  }
+  if (out) return total === out.length ? out : out.slice(0, total);
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  return bytes;
+}
+
+// Fetch one byte range with retries; every attempt re-runs the full
+// redirect + SSRF validation chain.
+async function fetchRangeChunk(url, start, end, signal) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await sleep(250 * attempt);
+    try {
+      const { res } = await fetchImportHop(url, signal,
+        { Range: `bytes=${start}-${end}` });
+      if (res.status !== 206) {
+        try { await res.body?.cancel(); } catch { /* ignore */ }
+        if (res.status === 200) {
+          throw new UrlImportError("norange", "الموقع ما يدعم التنزيل المتوازي");
+        }
+        throw urlHttpError(res.status);
+      }
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.length !== end - start + 1) {
+        throw new UrlImportError("unreachable", "انقطع التنزيل بنص الطريق، جرّب مرة ثانية");
+      }
+      return buf;
+    } catch (e) {
+      lastError = urlFetchFailure(e);
+      if (lastError.code === "blocked" || lastError.code === "timeout" ||
+          lastError.code === "norange") throw lastError;
+    }
+  }
+  throw lastError;
+}
+
+async function fetchUrlFile(rawUrl, onProgress = null) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), URL_TIMEOUT_MS);
+  const signal = controller.signal;
+  try {
+    const startUrl = validateImportUrl(normalizeShareUrl(rawUrl));
+    // Probe with a first ranged chunk: a 206 tells us the total size
+    // and that parallel ranges will work; a 200 means single-stream.
+    let { res, url } = await fetchImportHop(startUrl, signal,
+      { Range: `bytes=0-${URL_CHUNK_BYTES - 1}` });
+    if (res.status === 416) {
+      try { await res.body?.cancel(); } catch { /* ignore */ }
+      ({ res, url } = await fetchImportHop(startUrl, signal));
+    }
+    if (res.status === 206) {
+      const range = res.headers.get("Content-Range") || "";
+      const m = range.match(/bytes\s+(\d+)-(\d+)\/(\d+)/i);
+      const total = m ? Number(m[3]) : 0;
+      if (total > MAX_URL_BYTES) {
+        try { await res.body?.cancel(); } catch { /* ignore */ }
+        throw new UrlImportError("toolarge",
+          `الملف ${fmtSize(total)}، وحد الاستيراد من رابط ${fmtSize(MAX_URL_BYTES)}`);
+      }
+      if (total > 0 && total <= URL_CHUNK_BYTES) {
+        const bytes = await readBodyCapped(res, signal, total, onProgress);
+        return { bytes, finalUrl: url.toString(), headers: res.headers, url };
+      }
+      if (total >= URL_RANGE_MIN_BYTES) {
+        // Parallel path: first chunk is already in flight.
+        const out = new Uint8Array(total);
+        const headers = res.headers;
+        let done = 0;
+        const report = (n) => { done += n; if (onProgress) onProgress(done, total); };
+        const tasks = [{
+          start: 0,
+          run: async () => {
+            try {
+              const buf = new Uint8Array(await res.arrayBuffer());
+              if (buf.length !== URL_CHUNK_BYTES) throw new Error("short first chunk");
+              return buf;
+            } catch (e) {
+              if (e && e.name === "AbortError") throw urlFetchFailure(e);
+              return fetchRangeChunk(url, 0, URL_CHUNK_BYTES - 1, signal);
+            }
+          },
+        }];
+        for (let s0 = URL_CHUNK_BYTES; s0 < total; s0 += URL_CHUNK_BYTES) {
+          const start = s0;
+          const end = Math.min(total, s0 + URL_CHUNK_BYTES) - 1;
+          tasks.push({ start, run: () => fetchRangeChunk(url, start, end, signal) });
+        }
+        let next = 0;
+        const workers = Array.from(
+          { length: Math.min(URL_PARALLEL, tasks.length) }, async () => {
+            while (next < tasks.length) {
+              const task = tasks[next++];
+              const buf = await task.run();
+              out.set(buf, task.start);
+              report(buf.length);
+            }
+          });
+        await Promise.all(workers);
+        return { bytes: out, finalUrl: url.toString(), headers, url };
+      }
+      // Ranged but small/unknown total: finish with one sequential
+      // remainder range when total is known, else plain re-fetch.
+      if (total > URL_CHUNK_BYTES) {
+        const head = new Uint8Array(await res.arrayBuffer());
+        const tail = await fetchRangeChunk(url, head.length, total - 1, signal);
+        const bytes = new Uint8Array(total);
+        bytes.set(head, 0);
+        bytes.set(tail, head.length);
+        if (onProgress) onProgress(total, total);
+        return { bytes, finalUrl: url.toString(), headers: res.headers, url };
+      }
+      try { await res.body?.cancel(); } catch { /* ignore */ }
+      ({ res, url } = await fetchImportHop(startUrl, signal));
+    }
+    if (!res.ok) {
+      try { await res.body?.cancel(); } catch { /* ignore */ }
+      throw urlHttpError(res.status);
+    }
+    const declared = Number(res.headers.get("Content-Length") || 0);
+    const bytes = await readBodyCapped(res, signal, declared, onProgress);
+    return { bytes, finalUrl: url.toString(), headers: res.headers, url };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---- Byte cache for imported files (Cache API, colo-local, 1h TTL) --
+// R2 would be the durable option but enabling it requires a payment
+// method on the account; the Cache API is free and needs no binding.
+// A miss (eviction, other colo, expiry) simply re-downloads.
+async function cacheKeyRequest(material) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(material));
+  const hex = [...new Uint8Array(digest)]
+    .map((b) => b.toString(16).padStart(2, "0")).join("");
+  return new Request(`https://pdfify-import-cache.invalid/${hex}`);
+}
+
+async function cachePutBytes(material, bytes, contentType = "application/octet-stream") {
+  try {
+    if (typeof caches === "undefined" || !caches.default) return false;
+    const key = await cacheKeyRequest(material);
+    await caches.default.put(key, new Response(bytes, {
+      headers: {
+        "Content-Type": contentType,
+        "Content-Length": String(bytes.length),
+        "Cache-Control": `public, max-age=${URL_CACHE_TTL_S}`,
+        "X-Pdfify-Expires": String(Date.now() + URL_CACHE_TTL_S * 1000),
+      },
+    }));
+    return true;
+  } catch { return false; }
+}
+
+async function cacheGetBytes(material) {
+  try {
+    if (typeof caches === "undefined" || !caches.default) return null;
+    const key = await cacheKeyRequest(material);
+    const hit = await caches.default.match(key);
+    if (!hit) return null;
+    const expires = Number(hit.headers.get("X-Pdfify-Expires") || 0);
+    if (expires && expires < Date.now()) {
+      try { await caches.default.delete(key); } catch { /* ignore */ }
+      return null;
+    }
+    const bytes = new Uint8Array(await hit.arrayBuffer());
+    return bytes.length ? bytes : null;
+  } catch { return null; }
+}
+
+async function cacheImportedBytes(userId, item, bytes) {
+  return cachePutBytes(
+    `${userId}|${item.source_url}|${item.file_size || 0}`,
+    bytes, item.mime_type || "application/octet-stream");
+}
+
+async function cachedImportedBytes(userId, item) {
+  const bytes = await cacheGetBytes(
+    `${userId}|${item.source_url}|${item.file_size || 0}`);
+  if (!bytes) return null;
+  if (item.file_size && bytes.length !== item.file_size) return null;
+  if (bytes.length > MAX_URL_BYTES) return null;
+  return bytes;
+}
+
+async function downloadItemBytes(env, item, userId = null) {
+  if (item && item.source_url) {
+    if (userId !== null && userId !== undefined) {
+      const cached = await cachedImportedBytes(userId, item);
+      if (cached) return cached;
+    }
+    const { bytes } = await fetchUrlFile(item.source_url);
+    if (userId !== null && userId !== undefined) {
+      await cacheImportedBytes(userId, item, bytes);
+    }
+    return bytes;
+  }
+  return downloadFile(env, item.file_id);
+}
+
+function extractImportUrl(text) {
+  const trimmed = String(text || "").trim();
+  // Any scheme:// token goes through validation so ftp:// etc. get a
+  // clear rejection instead of the generic help text.
+  if (/^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+async function handleUrlImport(env, message, rawUrl) {
+  const chatId = message.chat.id;
+  const userId = message.from.id;
+  const check = await storeCall(env, userId, "urlImportCheck", {});
+  if (!check.allowed) {
+    await sendText(env, chatId,
+      `وصلت حد الاستيراد من روابط (${URL_IMPORTS_PER_HOUR} بالساعة). جرّب بعد ${check.waitMinutes} دقيقة.`);
+    return;
+  }
+  const progress = await tgCall(env, "sendMessage", {
+    chat_id: chatId,
+    text: `⏳ دا أنزّل الملف من الرابط… (الحد الأقصى ${fmtSize(MAX_URL_BYTES)})`,
+  });
+  const progressId = progress.ok && progress.result ? progress.result.message_id : null;
+  const finishProgress = async (text) => {
+    if (progressId) {
+      const edited = await tgCall(env, "editMessageText", {
+        chat_id: chatId, message_id: progressId, text,
+      }).catch(() => null);
+      if (edited && edited.ok) return;
+    }
+    await sendText(env, chatId, text);
+  };
+  try {
+    let lastProgressAt = 0;
+    let lastProgressPct = -1;
+    const onProgress = (done, total) => {
+      if (!progressId || !total) return;
+      const pct = Math.floor((done / total) * 100);
+      const now = Date.now();
+      if (pct >= 100 || pct - lastProgressPct < 10 || now - lastProgressAt < 2500) return;
+      lastProgressPct = pct;
+      lastProgressAt = now;
+      tgCall(env, "editMessageText", {
+        chat_id: chatId, message_id: progressId,
+        text: `⏳ دا أنزّل الملف من الرابط… ${pct}% (${fmtSize(done)} من ${fmtSize(total)})`,
+      }).catch(() => null);
+    };
+    const { bytes, finalUrl, headers, url } = await fetchUrlFile(rawUrl, onProgress);
+    const classified = classifyDownload(bytes, headers.get("Content-Type"), url);
+    if (!classified) {
+      await finishProgress(
+        "هذا الرابط ما نزّل ملفاً مدعوماً (يمكن صفحة ويب أو صيغة غير مدعومة).\n" +
+        "المدعوم: PDF وصور JPG/PNG/WEBP/GIF/BMP/TIFF/ICO/PPM وملفات DOCX/PPTX/XLSX/TXT/CSV/ZIP.\n" +
+        "أرسل رابطاً مباشراً للملف نفسه.");
+      return;
+    }
+    const fileName = fileNameFromResponse(url, headers, classified.format);
+    const item = {
+      message_id: message.message_id,
+      date: message.date || Math.floor(Date.now() / 1000),
+      file_id: null,
+      source_url: finalUrl,
+      file_name: fileName,
+      file_size: bytes.length,
+      mime_type: (headers.get("Content-Type") || "").split(";")[0] || null,
+      format: classified.format,
+    };
+    const result = await storeCall(env, userId, "add", { kind: classified.kind, item });
+    if (!result.added && result.full) {
+      await finishProgress(
+        `القائمة امتلأت (${result.limit} كحد أقصى). اختر عملية من القائمة أو /clear للبدء من جديد.`);
+      await showMenu(env, chatId, userId, classified.kind);
+      return;
+    }
+    if (!result.added && result.tooBig) {
+      await finishProgress("مجموع حجم القائمة وصل حد 120MB. عالج الموجود أولاً أو /clear.");
+      return;
+    }
+    await cacheImportedBytes(userId, item, bytes);
+    await finishProgress(`نزّلته ✅ ${fileName} (${fmtSize(bytes.length)})`);
+    await showMenu(env, chatId, userId, classified.kind, "main", true);
+  } catch (e) {
+    const text = e instanceof UrlImportError ? `⚠️ ${e.message}`
+      : "⚠️ ما گدرت أنزّل الملف من هذا الرابط. تأكد إنه رابط مباشر وشغال، وجرّب مرة ثانية.";
+    await finishProgress(text);
+  }
 }
 
 // ------------------------------------------------------------------- Images
@@ -1653,6 +2557,7 @@ function defaultState() {
     menus: {}, menuCounts: {}, outputName: null, watermarkOpacity: 0.35,
     lastReportAt: 0, jobWindow: { start: 0, count: 0 },
     decryptWindow: { start: 0, count: 0 }, recentUpdates: [],
+    urlWindow: { start: 0, count: 0 }, sourceWindow: { start: 0, count: 0 },
   };
 }
 
@@ -1788,6 +2693,33 @@ function applyStoreOp(data, op, args) {
         if (waitMs > 0) return { allowed: false, waitMinutes: Math.ceil(waitMs / 60000) };
         data.lastReportAt = now;
       }
+      return { allowed: true };
+    }
+    case "urlImportCheck": {
+      if (now - data.urlWindow.start > 3600 * 1000) {
+        data.urlWindow = { start: now, count: 0 };
+      }
+      if (data.urlWindow.count >= URL_IMPORTS_PER_HOUR) {
+        return {
+          allowed: false,
+          waitMinutes: Math.max(1, Math.ceil((data.urlWindow.start + 3600 * 1000 - now) / 60000)),
+        };
+      }
+      data.urlWindow.count++;
+      return { allowed: true };
+    }
+    case "sourceCheck": {
+      if (!data.sourceWindow) data.sourceWindow = { start: 0, count: 0 };
+      if (now - data.sourceWindow.start > 3600 * 1000) {
+        data.sourceWindow = { start: now, count: 0 };
+      }
+      if (data.sourceWindow.count >= SOURCE_SENDS_PER_HOUR) {
+        return {
+          allowed: false,
+          waitMinutes: Math.max(1, Math.ceil((data.sourceWindow.start + 3600 * 1000 - now) / 60000)),
+        };
+      }
+      data.sourceWindow.count++;
       return { allowed: true };
     }
     case "reset": {
@@ -1959,16 +2891,18 @@ const HELP = `أهلاً بيك في PDFify 🤖 بوت الصور وPDF وال�
 2️⃣ تظهر لك أزرار، اختر شنو تريد.
 3️⃣ توصلك النتيجة جاهزة، وبالترتيب نفسه إذا أرسلت عدة ملفات.
 
+🔗 ملف كبير أكبر من 20MB؟ أرسل رابطه المباشر (أو /url وبعده الرابط) وأنا أنزّله بنفسي لحد 60MB، وروابط Google Drive العامة مدعومة.
+
 📷 الصور: تحويل بين JPG وPNG وWEBP وGIF وBMP وTIFF وICO وPPM، دمجها PDF أو بوربوينت PPTX أو وورد DOCX، ضغط ذكي يحافظ على الجودة، علامة مائية بنص أو شعار وبشفافية تختارها، تنظيف مسح، ملصق، تدوير، قص، ZIP.
 📄 PDF: دمج، تقسيم، استخراج وحذف وعكس صفحات، أرقام صفحات، علامة مائية، ضغط، حماية وفك حماية بكلمة سر، استخراج الصور، وأدوات متقدمة.
 🗂 ملفات: DOCX وPPTX وXLSX وTXT وZIP وCSV — تحويل واستخراج نص وصور وضغط.
 
 أوامر سريعة (موجودة أيضاً بالزر الجانبي ☰ بجانب مربع الكتابة):
-/queue الملفات المنتظرة • /undo حذف آخر ملف • /clear مسح القائمة
+/url استيراد ملف من رابط • /queue الملفات المنتظرة • /undo حذف آخر ملف • /clear مسح القائمة
 /name تسمية الملف الناتج • /logo تعيين شعار • /report إرسال شكوى أو خطأ
 /formats الصيغ المدعومة • /source الكود المفتوح المصدر
 
-حد الملف الواحد 20MB (حد تلجرام للبوتات).`;
+حد الملف المرسل مباشرة 20MB (حد تلجرام للبوتات)، ومن رابط لحد 60MB.`;
 
 const FORMAT_LABELS = {
   jpg: "JPG", png: "PNG", webp: "WEBP", gif: "GIF", bmp: "BMP",
@@ -2166,6 +3100,9 @@ function menuKeyboard(kind, items, view = "main") {
   if (formats.some((f) => ["txt", "md", "csv"].includes(f))) {
     rows.push([{ text: "📝 تحويل وورد DOCX", callback_data: "file:docx" }]);
   }
+  if (formats.includes("part")) {
+    rows.push([{ text: "دمج الملفات بملف واحد", callback_data: "file:mergeparts" }]);
+  }
   rows.push([{ text: "🗜 ضغط ZIP", callback_data: "file:compress" },
              { text: "🗑 مسح القائمة", callback_data: "sys:clear:file" }]);
   return rows;
@@ -2215,7 +3152,7 @@ async function scheduleMenu(env, chatId, userId, kind, expectedCount, isAlbum) {
 // one Worker invocation per file; combined jobs (merge, images→one PDF,
 // ZIP) run in a single invocation because they produce one output.
 
-const COMBINED_ACTIONS = new Set(["img:pdf_all", "img:pdf_a4", "img:zip", "img:pptx", "img:docx", "pdf:merge"]);
+const COMBINED_ACTIONS = new Set(["img:pdf_all", "img:pdf_a4", "img:zip", "img:pptx", "img:docx", "pdf:merge", "file:mergeparts"]);
 const isCombinedAction = (action) =>
   COMBINED_ACTIONS.has(action) || action.startsWith("img:pdf_page:");
 const PROMPT_ACTIONS = {
@@ -2355,13 +3292,13 @@ function outputBase(job, item, index, total) {
   return baseName(item, index);
 }
 
-async function downloadAll(env, items) {
+async function downloadAll(env, items, userId = null) {
   const results = new Array(items.length);
   let next = 0;
   const workers = Array.from({ length: Math.min(4, items.length) }, async () => {
     while (next < items.length) {
       const index = next++;
-      results[index] = await downloadFile(env, items[index].file_id);
+      results[index] = await downloadItemBytes(env, items[index], userId);
     }
   });
   await Promise.all(workers);
@@ -2380,11 +3317,13 @@ async function embedImageForPdf(env, doc, bytes) {
 }
 
 async function processItem(env, userId, job, item, index, total) {
+  const sendDoc = (e2, c2, b2, f2, cap2) => sendDocumentBytes(e2, c2, b2, f2, cap2, userId);
   const chatId = job.chatId;
   const prefix = captionPrefix(index, total);
   const base = outputBase(job, item, index, total);
-  let bytes = await downloadFile(env, item.file_id);
-  if (bytes.length > MAX_FILE_BYTES) throw new Error("الملف أكبر من حد 20MB");
+  let bytes = await downloadItemBytes(env, item, userId);
+  const byteCap = item.source_url ? MAX_URL_BYTES : MAX_FILE_BYTES;
+  if (bytes.length > byteCap) throw new Error(`الملف أكبر من حد ${fmtSize(byteCap)}`);
   const op = job.action;
 
   if (job.kind === "image") {
@@ -2405,7 +3344,7 @@ async function processItem(env, userId, job, item, index, total) {
       const doc = await PDFDocument.create();
       const { embedded, width, height } = await embedImageForPdf(env, doc, bytes);
       doc.addPage([width, height]).drawImage(embedded, { x: 0, y: 0, width, height });
-      await sendDocumentBytes(env, chatId, await doc.save(), `${base}.pdf`, `${prefix}تحوّلت إلى PDF ✅`);
+      await sendDoc(env, chatId, await doc.save(), `${base}.pdf`, `${prefix}تحوّلت إلى PDF ✅`);
       return;
     }
     if (op.startsWith("img:fmt:")) {
@@ -2416,33 +3355,33 @@ async function processItem(env, userId, job, item, index, total) {
       if (target === "avif") {
         const converted = await hfConvert(env, "image-convert", bytes,
           item.file_name || "image.png", { target: "avif", quality: 80 });
-        return sendDocumentBytes(env, chatId, converted.bytes, `${base}.avif`,
+        return sendDoc(env, chatId, converted.bytes, `${base}.avif`,
           `${prefix}تم التحويل إلى AVIF ✅`);
       }
       const img = await decodeImageAsync(env, bytes);
       const out = await encodeImageAs(env, img, target, 92);
-      return sendDocumentBytes(env, chatId, out, `${base}.${target}`,
+      return sendDoc(env, chatId, out, `${base}.${target}`,
         `${prefix}تم التحويل إلى ${FORMAT_LABELS[target]} ✅ (${fmtSize(bytes.length)} ← ${fmtSize(out.length)})`);
     }
     const img = await decodeImageAsync(env, bytes);
     const opacity = job.params.opacity ?? 0.35;
     switch (op) {
       case "img:png":
-        return sendDocumentBytes(env, chatId, encodePng(img), `${base}.png`, `${prefix}تم التحويل إلى PNG ✅`);
+        return sendDoc(env, chatId, encodePng(img), `${base}.png`, `${prefix}تم التحويل إلى PNG ✅`);
       case "img:jpg":
-        return sendDocumentBytes(env, chatId, encodeJpg(img, 92), `${base}.jpg`, `${prefix}تم التحويل إلى JPG ✅`);
+        return sendDoc(env, chatId, encodeJpg(img, 92), `${base}.jpg`, `${prefix}تم التحويل إلى JPG ✅`);
       case "img:gray":
-        return sendDocumentBytes(env, chatId, encodePng(grayscale(img)), `${base}-gray.png`, `${prefix}صارت أبيض وأسود ✅`);
+        return sendDoc(env, chatId, encodePng(grayscale(img)), `${base}-gray.png`, `${prefix}صارت أبيض وأسود ✅`);
       case "img:scan": {
         const work = Math.max(img.width, img.height) > 2400
           ? resizeBilinear(img, img.width * 2400 / Math.max(img.width, img.height),
               img.height * 2400 / Math.max(img.width, img.height))
           : img;
-        return sendDocumentBytes(env, chatId, encodePng(scanClean(work)), `${base}-scan.png`, `${prefix}تنظّفت كمسح مستند ✅`);
+        return sendDoc(env, chatId, encodePng(scanClean(work)), `${base}-scan.png`, `${prefix}تنظّفت كمسح مستند ✅`);
       }
       case "img:half": {
         const out = resizeBilinear(img, img.width / 2, img.height / 2);
-        return sendDocumentBytes(env, chatId, encodePng(out), `${base}-small.png`,
+        return sendDoc(env, chatId, encodePng(out), `${base}-small.png`,
           `${prefix}تصغّرت إلى ${out.width}×${out.height} ✅`);
       }
       case "img:width": {
@@ -2450,7 +3389,7 @@ async function processItem(env, userId, job, item, index, total) {
         const height = Math.round(img.height * width / img.width);
         assertPixelLimits(width, height);
         const out = resizeBilinear(img, width, height);
-        return sendDocumentBytes(env, chatId, encodePng(out), `${base}-${width}px.png`,
+        return sendDoc(env, chatId, encodePng(out), `${base}-${width}px.png`,
           `${prefix}صارت ${out.width}×${out.height} ✅`);
       }
       case "img:compress":
@@ -2460,7 +3399,7 @@ async function processItem(env, userId, job, item, index, total) {
         const level = op.split(":")[2] || "balanced";
         const result = await smartCompressImage(env, img, bytes, sourceFormat, level);
         const saved = bytes.length - result.bytes.length;
-        return sendDocumentBytes(env, chatId, result.bytes, `${base}-compressed.${result.ext}`,
+        return sendDoc(env, chatId, result.bytes, `${base}-compressed.${result.ext}`,
           result.unchanged
             ? `${prefix}الصورة مضغوطة أصلاً بأفضل شكل، رجّعتها كما هي (${fmtSize(bytes.length)})`
             : `${prefix}انضغطت بجودة عالية: ${fmtSize(bytes.length)} ← ${fmtSize(result.bytes.length)} (وفّرت ${Math.round(saved / bytes.length * 100)}%) ✅`);
@@ -2468,33 +3407,33 @@ async function processItem(env, userId, job, item, index, total) {
       case "img:sticker": {
         const scale = 512 / Math.max(img.width, img.height);
         const out = scale < 1 ? resizeBilinear(img, img.width * scale, img.height * scale) : img;
-        return sendDocumentBytes(env, chatId, encodePng(out), `${base}-sticker.png`,
+        return sendDoc(env, chatId, encodePng(out), `${base}-sticker.png`,
           `${prefix}ملصق ${out.width}×${out.height} PNG ✅`);
       }
       case "img:rot":
-        return sendDocumentBytes(env, chatId, encodePng(rotate90(img)), `${base}-rotated.png`, `${prefix}تدوّرت 90° ✅`);
+        return sendDoc(env, chatId, encodePng(rotate90(img)), `${base}-rotated.png`, `${prefix}تدوّرت 90° ✅`);
       case "img:flip":
-        return sendDocumentBytes(env, chatId, encodePng(flipHorizontal(img)), `${base}-flipped.png`, `${prefix}انقلبت أفقياً ✅`);
+        return sendDoc(env, chatId, encodePng(flipHorizontal(img)), `${base}-flipped.png`, `${prefix}انقلبت أفقياً ✅`);
       case "img:square": {
         const out = squareCrop(img);
-        return sendDocumentBytes(env, chatId, encodePng(out), `${base}-square.png`,
+        return sendDoc(env, chatId, encodePng(out), `${base}-square.png`,
           `${prefix}قص مربع ${out.width}×${out.height} ✅`);
       }
       case "img:cropwhite": {
         const out = cropWhiteBorders(img);
-        return sendDocumentBytes(env, chatId, encodePng(out), `${base}-cropped.png`,
+        return sendDoc(env, chatId, encodePng(out), `${base}-cropped.png`,
           `${prefix}انقصّت الحواف البيضاء، صارت ${out.width}×${out.height} ✅`);
       }
       case "img:wmtext": {
         const out = textWatermarkImage(img, job.params.text, opacity);
-        return sendDocumentBytes(env, chatId, encodePng(out), `${base}-watermarked.png`,
+        return sendDoc(env, chatId, encodePng(out), `${base}-watermarked.png`,
           `${prefix}انضافت العلامة المائية بشفافية ${Math.round(opacity * 100)}% ✅`);
       }
       case "img:logo": {
         const { logo } = await storeCall(env, userId, "getLogo");
         if (!logo) throw new Error("ما عندك شعار محفوظ. أرسل /logo وبعدين صورة الشعار (يفضّل PNG بخلفية شفافة)");
         const logoImg = await decodeImageAsync(env, await downloadFile(env, logo.file_id));
-        return sendDocumentBytes(env, chatId, encodePng(compositeLogo(img, logoImg, opacity)),
+        return sendDoc(env, chatId, encodePng(compositeLogo(img, logoImg, opacity)),
           `${base}-watermarked.png`,
           `${prefix}انحط الشعار بشفافية ${Math.round(opacity * 100)}% ✅`);
       }
@@ -2534,7 +3473,7 @@ async function processItem(env, userId, job, item, index, total) {
       op === "pdf:ocr" ? "pdf-ocr" : "pdf-to-images", bytes,
       item.file_name || "document.pdf",
       op === "pdf:ocr" ? { languages: "ara+eng" } : { dpi: 200 });
-    return sendDocumentBytes(env, chatId, converted.bytes,
+    return sendDoc(env, chatId, converted.bytes,
       converted.filename || `${base}-${op === "pdf:ocr" ? "ocr.pdf" : "pages.zip"}`,
       `${prefix}${op === "pdf:ocr" ? "انستخرج النص وصار الملف قابلاً للبحث" : "تحوّلت الصفحات إلى صور"} ✅`);
   }
@@ -2546,11 +3485,19 @@ async function processItem(env, userId, job, item, index, total) {
   switch (op) {
     case "pdf:split": {
       if (pages > 20) throw new Error(`الملف بيه ${pages} صفحة، والتقسيم المباشر حدّه 20. جرّب «تقسيم ZIP» من الأدوات المتقدمة`);
+      const splitParts = [];
       for (let i = 0; i < pages; i++) {
         const out = await copyToNew(doc, [i]);
-        await sendDocumentBytes(env, chatId, await out.save(),
-          `${base}-page${String(i + 1).padStart(2, "0")}.pdf`,
+        const partBytes = await out.save();
+        const partName = `${base}-page${String(i + 1).padStart(2, "0")}.pdf`;
+        splitParts.push({ bytes: partBytes, filename: partName, kind: "pdf" });
+        await sendDoc(env, chatId, partBytes, partName,
           `${prefix}صفحة ${i + 1} من ${pages}`);
+      }
+      if (pages > 1) {
+        const mergeId = await storeSplitForMerge(userId, splitParts, `${base}.pdf`);
+        await offerMergeButton(env, chatId, mergeId,
+          "إذا تريد أرجع أدمج الصفحات بملف واحد اضغط الزر (يبقى متاحاً ساعة وحدة):");
       }
       return;
     }
@@ -2561,13 +3508,13 @@ async function processItem(env, userId, job, item, index, total) {
         const out = await copyToNew(doc, [i]);
         files[`${base}-page${String(i + 1).padStart(3, "0")}.pdf`] = await out.save();
       }
-      return sendDocumentBytes(env, chatId, zipSync(files, { level: 0 }), `${base}-pages.zip`,
+      return sendDoc(env, chatId, zipSync(files, { level: 0 }), `${base}-pages.zip`,
         `${prefix}تقسّم إلى ${pages} صفحة داخل ZIP ✅`);
     }
     case "pdf:extract": {
       const indices = parsePageRange(job.params.range, pages);
       const out = await copyToNew(doc, indices);
-      return sendDocumentBytes(env, chatId, await out.save(), `${base}-extracted.pdf`,
+      return sendDoc(env, chatId, await out.save(), `${base}-extracted.pdf`,
         `${prefix}استُخرجت ${indices.length} صفحة (${job.params.range}) ✅`);
     }
     case "pdf:delete": {
@@ -2575,17 +3522,17 @@ async function processItem(env, userId, job, item, index, total) {
       const keep = doc.getPageIndices().filter((i) => !remove.has(i));
       if (!keep.length) throw new Error("ما يصير تحذف كل الصفحات");
       const out = await copyToNew(doc, keep);
-      return sendDocumentBytes(env, chatId, await out.save(), `${base}-trimmed.pdf`,
+      return sendDoc(env, chatId, await out.save(), `${base}-trimmed.pdf`,
         `${prefix}انحذفت ${remove.size} صفحة، بقى ${keep.length} ✅`);
     }
     case "pdf:reverse": {
       const out = await copyToNew(doc, [...doc.getPageIndices()].reverse());
-      return sendDocumentBytes(env, chatId, await out.save(), `${base}-reversed.pdf`,
+      return sendDoc(env, chatId, await out.save(), `${base}-reversed.pdf`,
         `${prefix}انعكس ترتيب ${pages} صفحة ✅`);
     }
     case "pdf:first": {
       const out = await copyToNew(doc, [0]);
-      return sendDocumentBytes(env, chatId, await out.save(), `${base}-page1.pdf`, `${prefix}أول صفحة ✅`);
+      return sendDoc(env, chatId, await out.save(), `${base}-page1.pdf`, `${prefix}أول صفحة ✅`);
     }
     case "pdf:rot90":
     case "pdf:rot180": {
@@ -2593,29 +3540,29 @@ async function processItem(env, userId, job, item, index, total) {
       for (const page of doc.getPages()) {
         page.setRotation(degrees((page.getRotation().angle + angle) % 360));
       }
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-rotated.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-rotated.pdf`,
         `${prefix}تدوّرت كل الصفحات ${angle}° ✅`);
     }
     case "pdf:numbers": {
       await addPageNumbers(doc);
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-numbered.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-numbered.pdf`,
         `${prefix}انضافت أرقام الصفحات ✅`);
     }
     case "pdf:nup2":
     case "pdf:nup4": {
       const perSheet = op === "pdf:nup2" ? 2 : 4;
       const out = await nUpPdf(doc, perSheet);
-      return sendDocumentBytes(env, chatId, await out.save(), `${base}-${perSheet}up.pdf`,
+      return sendDoc(env, chatId, await out.save(), `${base}-${perSheet}up.pdf`,
         `${prefix}صارت ${perSheet} صفحات بكل ورقة (${out.getPageCount()} ورقة) ✅`);
     }
     case "pdf:headerfooter": {
       await addHeaderFooter(doc, job.params.header, job.params.footer);
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-headerfooter.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-headerfooter.pdf`,
         `${prefix}انضافت الترويسة والتذييل ✅`);
     }
     case "pdf:watermark": {
       await addWatermark(doc, job.params.text, opacity);
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-watermarked.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-watermarked.pdf`,
         `${prefix}انضافت العلامة المائية بشفافية ${Math.round(opacity * 100)}% ✅`);
     }
     case "pdf:logowm": {
@@ -2627,7 +3574,7 @@ async function processItem(env, userId, job, item, index, total) {
         throw new Error("شعار PDF لازم يكون PNG أو JPG");
       }
       await addLogoWatermarkPdf(doc, logoBytes, logoFormat, opacity);
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-watermarked.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-watermarked.pdf`,
         `${prefix}انحط الشعار علامة مائية بشفافية ${Math.round(opacity * 100)}% ✅`);
     }
     case "pdf:compress":
@@ -2643,42 +3590,42 @@ async function processItem(env, userId, job, item, index, total) {
       const changed = await recompressPdfImages(doc, settings.quality, settings.maxDim);
       const out = await doc.save({ useObjectStreams: true });
       const smaller = out.length < bytes.length;
-      return sendDocumentBytes(env, chatId, smaller ? out : bytes, `${base}-compressed.pdf`,
+      return sendDoc(env, chatId, smaller ? out : bytes, `${base}-compressed.pdf`,
         smaller
           ? `${prefix}انضغط مع الحفاظ على الجودة: ${fmtSize(bytes.length)} ← ${fmtSize(out.length)} (وفّرت ${Math.round((1 - out.length / bytes.length) * 100)}%${changed ? `، أُعيد ضغط ${changed} صورة` : ""}) ✅`
           : `${prefix}الملف مضغوط أصلاً بأفضل شكل، ما صغّر أكثر (${fmtSize(bytes.length)})`);
     }
     case "pdf:a4": {
       const out = await scaleToPaper(doc, "a4");
-      return sendDocumentBytes(env, chatId, await out.save(), `${base}-A4.pdf`,
+      return sendDoc(env, chatId, await out.save(), `${base}-A4.pdf`,
         `${prefix}تحجّم إلى A4 ✅`);
     }
     case "pdf:crop": {
       cropMargins(doc);
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-cropped.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-cropped.pdf`,
         `${prefix}انقصّت الهوامش 5% ✅`);
     }
     case "pdf:rename": {
       if (job.params.title) doc.setTitle(job.params.title.slice(0, 200));
       if (job.params.author) doc.setAuthor(job.params.author.slice(0, 200));
       const name = sanitizeName(job.params.name, base);
-      return sendDocumentBytes(env, chatId, await doc.save(), `${name}.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${name}.pdf`,
         `${prefix}تغيّرت التسمية والبيانات ✅`);
     }
     case "pdf:nolinks": {
       const removed = removeLinksAndAnnotations(doc);
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-nolinks.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-nolinks.pdf`,
         `${prefix}انحذفت الروابط والتعليقات من ${removed} صفحة ✅`);
     }
     case "pdf:sanitize": {
       sanitizePdf(doc);
-      return sendDocumentBytes(env, chatId, await doc.save({ useObjectStreams: true }),
+      return sendDoc(env, chatId, await doc.save({ useObjectStreams: true }),
         `${base}-clean.pdf`,
         `${prefix}تنظّف الملف: بيانات وصفية وروابط وجافاسكربت ومرفقات انحذفت ✅`);
     }
     case "pdf:repair": {
       const out = await copyToNew(doc, doc.getPageIndices());
-      return sendDocumentBytes(env, chatId, await out.save({ useObjectStreams: true }),
+      return sendDoc(env, chatId, await out.save({ useObjectStreams: true }),
         `${base}-repaired.pdf`, `${prefix}أُعيد بناء الملف وإصلاح بنيته ✅`);
     }
     case "pdf:encrypt": {
@@ -2687,12 +3634,12 @@ async function processItem(env, userId, job, item, index, total) {
         userPassword: job.params.password,
         ownerPassword,
       });
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}-protected.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}-protected.pdf`,
         `${prefix}انحمى بكلمة سر (AES-256) 🔒 لا تنسى كلمة السر`);
     }
     case "pdf:decrypt": {
       const out = await copyToNew(doc, doc.getPageIndices());
-      return sendDocumentBytes(env, chatId, await out.save(), `${base}-unlocked.pdf`,
+      return sendDoc(env, chatId, await out.save(), `${base}-unlocked.pdf`,
         `${prefix}انفكّت الحماية 🔓`);
     }
     case "pdf:images": {
@@ -2707,12 +3654,12 @@ async function processItem(env, userId, job, item, index, total) {
         images.forEach((image, i) => {
           files[`${base}-image${String(i + 1).padStart(2, "0")}.${image.ext}`] = image.bytes;
         });
-        return sendDocumentBytes(env, chatId, zipSync(files, { level: 0 }),
+        return sendDoc(env, chatId, zipSync(files, { level: 0 }),
           `${base}-images.zip`,
           `${prefix}استُخرجت ${images.length} صورة مضمّنة داخل ZIP ✅`);
       }
       for (let i = 0; i < images.length; i++) {
-        await sendDocumentBytes(env, chatId, images[i].bytes,
+        await sendDoc(env, chatId, images[i].bytes,
           `${base}-image${i + 1}.${images[i].ext}`,
           `${prefix}صورة مضمّنة ${i + 1}/${images.length} (${images[i].width}×${images[i].height})`);
       }
@@ -2728,6 +3675,7 @@ async function processItem(env, userId, job, item, index, total) {
 
 // Generic files: DOCX/PPTX/XLSX/TXT/CSV/MD/ZIP/SVG/HEIC/AVIF.
 async function processFileItem(env, userId, job, item, bytes, base, prefix) {
+  const sendDoc = (e2, c2, b2, f2, cap2) => sendDocumentBytes(e2, c2, b2, f2, cap2, userId);
   const chatId = job.chatId;
   const format = item.format || extOf(item.file_name);
   const op = job.action;
@@ -2751,7 +3699,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
     const zipped = zipSync(
       { [`${base}.${format || "bin"}`]: bytes }, { level: 9 });
     const smaller = zipped.length < bytes.length;
-    return sendDocumentBytes(env, chatId, smaller ? zipped : bytes,
+    return sendDoc(env, chatId, smaller ? zipped : bytes,
       smaller ? `${base}.zip` : `${base}.${format || "bin"}`,
       smaller
         ? `${prefix}انضغط: ${fmtSize(bytes.length)} ← ${fmtSize(zipped.length)} ✅`
@@ -2761,7 +3709,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
     const { images, paragraphs } = officeExtract(bytes, format);
     if (op === "file:txt") {
       if (!paragraphs.length) throw new Error("ما لگيت نص قابل للاستخراج بهذا الملف");
-      return sendDocumentBytes(env, chatId,
+      return sendDoc(env, chatId,
         textEncoder.encode(paragraphs.join("\n\n")), `${base}.txt`,
         `${prefix}انستخرج النص ✅`);
     }
@@ -2772,11 +3720,11 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
         images.forEach((image, i) => {
           files[`${base}-image${String(i + 1).padStart(2, "0")}.${image.ext}`] = image.bytes;
         });
-        return sendDocumentBytes(env, chatId, zipSync(files, { level: 0 }),
+        return sendDoc(env, chatId, zipSync(files, { level: 0 }),
           `${base}-images.zip`, `${prefix}استُخرجت ${images.length} صورة ✅`);
       }
       for (let i = 0; i < images.length; i++) {
-        await sendDocumentBytes(env, chatId, images[i].bytes,
+        await sendDoc(env, chatId, images[i].bytes,
           `${base}-image${i + 1}.${images[i].ext}`,
           `${prefix}صورة ${i + 1}/${images.length}`);
       }
@@ -2788,7 +3736,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
       for (const [name, data] of Object.entries(entries)) {
         if (!BLOCKED_EXTENSIONS.has(extOf(name))) files[name] = data;
       }
-      return sendDocumentBytes(env, chatId, zipSync(files, { level: 6 }),
+      return sendDoc(env, chatId, zipSync(files, { level: 6 }),
         `${base}-contents.zip`, `${prefix}محتويات الملف الداخلية (${Object.keys(files).length} عنصر) ✅`);
     }
     if (op === "file:pdf") {
@@ -2796,7 +3744,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
       try {
         const converted = await hfConvert(env, "office-to-pdf", bytes,
           item.file_name || `document.${format}`, {});
-        return sendDocumentBytes(env, chatId, converted.bytes,
+        return sendDoc(env, chatId, converted.bytes,
           converted.filename || `${base}.pdf`, `${prefix}تحوّل إلى PDF ✅`);
       } catch (e) {
         if (!String(e.message).includes("غير مفعّل")) throw e;
@@ -2826,7 +3774,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
         const copied = await doc.copyPages(textDoc, textDoc.getPageIndices());
         for (const page of copied) doc.addPage(page);
       }
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}.pdf`,
         `${prefix}بُني PDF من صور ونص الملف (تحويل تقريبي؛ الكامل يحتاج خدمة Hugging Face) ✅`);
     }
   }
@@ -2835,7 +3783,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
     const names = Object.keys(entries);
     if (!names.length) throw new Error("الأرشيف فارغ أو محمي");
     if (op === "file:txt") {
-      return sendDocumentBytes(env, chatId,
+      return sendDoc(env, chatId,
         textEncoder.encode(names.map((name) => `${name} (${fmtSize(entries[name].length)})`).join("\n")),
         `${base}-list.txt`, `${prefix}قائمة محتويات الأرشيف (${names.length} عنصر) ✅`);
     }
@@ -2848,7 +3796,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
         imageNames.slice(0, 50).forEach((name, i) => {
           files[`${String(i + 1).padStart(2, "0")}-${sanitizeName(name.split("/").pop(), "image")}`] = entries[name];
         });
-        return sendDocumentBytes(env, chatId, zipSync(files, { level: 0 }),
+        return sendDoc(env, chatId, zipSync(files, { level: 0 }),
           `${base}-images.zip`, `${prefix}استُخرجت ${Object.keys(files).length} صورة ✅`);
       }
       const doc = await PDFDocument.create();
@@ -2856,7 +3804,7 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
         const { embedded, width, height } = await embedImageForPdf(env, doc, entries[name]);
         doc.addPage([width, height]).drawImage(embedded, { x: 0, y: 0, width, height });
       }
-      return sendDocumentBytes(env, chatId, await doc.save(), `${base}.pdf`,
+      return sendDoc(env, chatId, await doc.save(), `${base}.pdf`,
         `${prefix}اندمجت ${Math.min(imageNames.length, 50)} صورة من الأرشيف في PDF ✅`);
     }
     if (op === "file:extract") {
@@ -2864,12 +3812,12 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
       if (safe.length > 10) {
         const files = {};
         for (const name of safe) files[name] = entries[name];
-        return sendDocumentBytes(env, chatId, zipSync(files, { level: 6 }),
+        return sendDoc(env, chatId, zipSync(files, { level: 6 }),
           `${base}-extracted.zip`,
           `${prefix}فُك الأرشيف وأُعيد تجميعه بأمان (${safe.length} ملف) ✅`);
       }
       for (let i = 0; i < safe.length; i++) {
-        await sendDocumentBytes(env, chatId, entries[safe[i]],
+        await sendDoc(env, chatId, entries[safe[i]],
           sanitizeName(safe[i].split("/").pop(), `file-${i + 1}`),
           `${prefix}ملف ${i + 1}/${safe.length}: ${safe[i]}`);
       }
@@ -2879,18 +3827,18 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
   if (["txt", "md", "csv"].includes(format)) {
     const text = new TextDecoder().decode(bytes);
     if (op === "file:txt") {
-      return sendDocumentBytes(env, chatId, bytes, `${base}.txt`,
+      return sendDoc(env, chatId, bytes, `${base}.txt`,
         `${prefix}هذا ملف نصي أصلاً ✅`);
     }
     if (op === "file:docx") {
       const paragraphs = text.split(/\r?\n/);
-      return sendDocumentBytes(env, chatId,
+      return sendDoc(env, chatId,
         buildDocx({ paragraphs, title: job.outputName || "" }), `${base}.docx`,
         `${prefix}تحوّل إلى وورد DOCX ✅`);
     }
     if (op === "file:pdf") {
       const pdf = await textToPdf(text);
-      return sendDocumentBytes(env, chatId, pdf, `${base}.pdf`,
+      return sendDoc(env, chatId, pdf, `${base}.pdf`,
         `${prefix}تحوّل إلى PDF ✅`);
     }
   }
@@ -2900,22 +3848,43 @@ async function processFileItem(env, userId, job, item, bytes, base, prefix) {
     const doc = await PDFDocument.create();
     const { embedded, width, height } = await embedImageForPdf(env, doc, converted.bytes);
     doc.addPage([width, height]).drawImage(embedded, { x: 0, y: 0, width, height });
-    return sendDocumentBytes(env, chatId, await doc.save(), `${base}.pdf`,
+    return sendDoc(env, chatId, await doc.save(), `${base}.pdf`,
       `${prefix}تحوّل إلى PDF ✅`);
   }
   throw new Error("هذه العملية غير متاحة لهذه الصيغة هنا");
 }
 
 async function processCombined(env, userId, job) {
+  const sendDoc = (e2, c2, b2, f2, cap2) => sendDocumentBytes(e2, c2, b2, f2, cap2, userId);
   const chatId = job.chatId;
   const items = job.items;
   const combinedBase = job.outputName ? sanitizeName(job.outputName, "file") : null;
+
+  if (job.action === "file:mergeparts") {
+    const partNo = (item) => {
+      const m = String(item.file_name || "").match(/\.part(\d{3})$/i);
+      return m ? Number(m[1]) : 999;
+    };
+    const ordered = [...items].sort((a, b) => partNo(a) - partNo(b));
+    if (ordered.length < 2) {
+      await sendText(env, chatId, "الدمج يحتاج جزأين على الأقل. أرسل بقية الأجزاء (.part001، .part002…) وبعدين اضغط «دمج الملفات بملف واحد».");
+      return;
+    }
+    const allBytes = await downloadAll(env, ordered, userId);
+    const merged = new Uint8Array(allBytes.reduce((n, b) => n + b.length, 0));
+    let offset = 0;
+    for (const b of allBytes) { merged.set(b, offset); offset += b.length; }
+    const originalName = String(ordered[0].file_name || "merged.bin")
+      .replace(/\.part\d{3}$/i, "") || "merged.bin";
+    return sendDoc(env, chatId, merged, originalName,
+      `اندمجت ${ordered.length} أجزاء بملف واحد ✅ (${fmtSize(merged.length)})`);
+  }
 
   if (job.action === "img:pdf_all" || job.action === "img:pdf_a4" ||
       job.action.startsWith("img:pdf_page:")) {
     const paper = job.action === "img:pdf_a4" ? "a4"
       : job.action.startsWith("img:pdf_page:") ? job.action.split(":")[2] : null;
-    const allBytes = await downloadAll(env, items);
+    const allBytes = await downloadAll(env, items, userId);
     const doc = await PDFDocument.create();
     for (let i = 0; i < items.length; i++) {
       let bytes = allBytes[i];
@@ -2944,14 +3913,14 @@ async function processCombined(env, userId, job) {
       }
     }
     if (combinedBase) doc.setTitle(combinedBase);
-    await sendDocumentBytes(env, chatId, await doc.save(),
+    await sendDoc(env, chatId, await doc.save(),
       `${combinedBase || "images"}.pdf`,
       `اندمجت ${items.length} صورة في PDF واحد، صفحة لكل صورة وبالترتيب نفسه ✅`);
     return;
   }
 
   if (job.action === "img:pptx" || job.action === "img:docx") {
-    const allBytes = await downloadAll(env, items);
+    const allBytes = await downloadAll(env, items, userId);
     const images = [];
     for (let i = 0; i < items.length; i++) {
       let bytes = allBytes[i];
@@ -2971,12 +3940,12 @@ async function processCombined(env, userId, job) {
       }
     }
     if (job.action === "img:pptx") {
-      await sendDocumentBytes(env, chatId,
+      await sendDoc(env, chatId,
         buildPptx(images, combinedBase || "PDFify"),
         `${combinedBase || "images"}.pptx`,
         `صارت ${items.length} شريحة بوربوينت، صورة بكل شريحة وبالترتيب نفسه ✅`);
     } else {
-      await sendDocumentBytes(env, chatId,
+      await sendDoc(env, chatId,
         buildDocx({ images, title: combinedBase || "" }),
         `${combinedBase || "images"}.docx`,
         `اندمجت ${items.length} صورة في ملف وورد DOCX وبالترتيب نفسه ✅`);
@@ -2986,20 +3955,20 @@ async function processCombined(env, userId, job) {
 
   if (job.action === "img:zip") {
     if (items.length > 10) throw new Error("ZIP حدّه 10 صور بالمرة. قسّمها أو اختر تحويل صيغة عادي");
-    const allBytes = await downloadAll(env, items);
+    const allBytes = await downloadAll(env, items, userId);
     const files = {};
     for (let i = 0; i < items.length; i++) {
       const format = magicFormat(allBytes[i]) || items[i].format || "jpg";
       files[`${String(i + 1).padStart(2, "0")}-${baseName(items[i], i)}.${format}`] = allBytes[i];
     }
-    await sendDocumentBytes(env, chatId, zipSync(files, { level: 0 }),
+    await sendDoc(env, chatId, zipSync(files, { level: 0 }),
       `${combinedBase || "images"}.zip`,
       `${items.length} صورة داخل ZIP، مرقّمة بالترتيب ✅`);
     return;
   }
 
   if (job.action === "pdf:merge") {
-    const allBytes = await downloadAll(env, items);
+    const allBytes = await downloadAll(env, items, userId);
     const out = await PDFDocument.create();
     let totalPages = 0;
     for (const bytes of allBytes) {
@@ -3010,7 +3979,7 @@ async function processCombined(env, userId, job) {
       for (const page of copied) out.addPage(page);
     }
     if (combinedBase) out.setTitle(combinedBase);
-    await sendDocumentBytes(env, chatId, await out.save(),
+    await sendDoc(env, chatId, await out.save(),
       `${combinedBase || "merged"}.pdf`,
       `اندمجت ${items.length} ملفات بالترتيب، المجموع ${out.getPageCount()} صفحة ✅`);
     return;
@@ -3024,6 +3993,7 @@ async function processCombined(env, userId, job) {
 const BOT_COMMANDS = [
   { command: "start", description: "بدء واستخدام البوت" },
   { command: "help", description: "شرح كل الخدمات" },
+  { command: "url", description: "استيراد ملف كبير من رابط (لحد 60MB)" },
   { command: "queue", description: "الملفات المنتظرة بالترتيب" },
   { command: "name", description: "تسمية الملف الناتج" },
   { command: "logo", description: "تعيين شعار العلامة المائية" },
@@ -3067,7 +4037,7 @@ async function askOpacity(env, chatId, userId, pending) {
   });
 }
 
-const CALLBACK_PATTERN = /^(menu:(image|pdf|file):(main|docs|formats|edit|compress|watermark|opacity|pages|pagesize|advanced)|sys:(name|setlogo|cancel|clear:(image|pdf|file)|opacity:(10|25|50|75|90))|wmop:(10|25|50|75|90)|img:(pdf_all|pdf_a4|pdf_page:(a3|a4|a5|letter|legal)|pdf_each|pptx|docx|zip|gray|scan|half|width|sticker|rot|flip|square|cropwhite|info|logo|wmtext|png|jpg|pdf|compress(:(high|balanced|strong))?|fmt:(jpg|png|webp|gif|bmp|tiff|ico|ppm|avif))|pdf:(merge|split|splitzip|extract|delete|reverse|first|rot90|rot180|rot|numbers|nup2|nup4|headerfooter|watermark|logowm|a4|crop|rename|nolinks|sanitize|repair|encrypt|decrypt|images|info|toimages|ocr|compress(:(high|balanced|strong))?)|file:(info|pdf|txt|images|extract|compress|docx))$/;
+const CALLBACK_PATTERN = /^(merge:[0-9a-f]{12}|menu:(image|pdf|file):(main|docs|formats|edit|compress|watermark|opacity|pages|pagesize|advanced)|sys:(source|sourcedl|name|setlogo|cancel|clear:(image|pdf|file)|opacity:(10|25|50|75|90))|wmop:(10|25|50|75|90)|img:(pdf_all|pdf_a4|pdf_page:(a3|a4|a5|letter|legal)|pdf_each|pptx|docx|zip|gray|scan|half|width|sticker|rot|flip|square|cropwhite|info|logo|wmtext|png|jpg|pdf|compress(:(high|balanced|strong))?|fmt:(jpg|png|webp|gif|bmp|tiff|ico|ppm|avif))|pdf:(merge|split|splitzip|extract|delete|reverse|first|rot90|rot180|rot|numbers|nup2|nup4|headerfooter|watermark|logowm|a4|crop|rename|nolinks|sanitize|repair|encrypt|decrypt|images|info|toimages|ocr|compress(:(high|balanced|strong))?)|file:(info|pdf|txt|images|extract|compress|docx|mergeparts))$/;
 
 async function handleCallback(env, cq, origin) {
   const chatId = cq.message && cq.message.chat && cq.message.chat.id;
@@ -3082,6 +4052,18 @@ async function handleCallback(env, cq, origin) {
   if (data.startsWith("menu:")) {
     const [, kind, view] = data.split(":");
     await showMenu(env, chatId, userId, kind, view);
+    return;
+  }
+  if (data.startsWith("merge:")) {
+    await handleMergeParts(env, chatId, userId, data.slice("merge:".length));
+    return;
+  }
+  if (data === "sys:source") {
+    await handleSource(env, chatId, userId);
+    return;
+  }
+  if (data === "sys:sourcedl") {
+    await handleSourceDownload(env, chatId, userId);
     return;
   }
   if (data === "sys:cancel") {
@@ -3343,7 +4325,7 @@ async function handleUpdate(env, update, origin) {
       file_name: attachment.file_name || null,
       file_size: attachment.file_size || null,
       mime_type: attachment.mime_type || null,
-      format: kind === "pdf" ? "pdf" : format,
+      format: kind === "pdf" ? "pdf" : (/\.part\d{3}$/i.test(attachment.file_name || "") ? "part" : format),
     };
     const result = await storeCall(env, userId, "add", { kind, item });
     if (!result.added && result.full) {
@@ -3388,13 +4370,29 @@ async function handleUpdate(env, update, origin) {
     }
   }
 
+  if (command === "/url" || command === "/link") {
+    if (!argument) {
+      await sendText(env, chatId,
+        `🔗 أرسل رابطاً مباشراً لملف PDF أو صورة أو مستند، وأنا أنزّله وأجهّز لك نفس القوائم.\n` +
+        `مثال: /url https://example.com/file.pdf\n` +
+        `الحد الأقصى ${fmtSize(MAX_URL_BYTES)}، وروابط Google Drive العامة مدعومة.`);
+      return;
+    }
+    await handleUrlImport(env, message, argument.split(/\s+/)[0]);
+    return;
+  }
+
   switch (command) {
     case "/start":
       await setupBotCommands(env, chatId);
-      await sendText(env, chatId, HELP);
+      await sendText(env, chatId, HELP, null, {
+        inline_keyboard: [[{ text: "📦 الكود المصدري", callback_data: "sys:source" }]],
+      });
       return;
     case "/help":
-      await sendText(env, chatId, HELP);
+      await sendText(env, chatId, HELP, null, {
+        inline_keyboard: [[{ text: "📦 الكود المصدري", callback_data: "sys:source" }]],
+      });
       return;
     case "/formats":
       await sendText(env, chatId,
@@ -3405,8 +4403,7 @@ async function handleUpdate(env, update, origin) {
         "البوت يتعرف على صيغة ملفك تلقائياً وما يعرضها ضمن خيارات التحويل حتى لا يصير التباس.");
       return;
     case "/source":
-      await sendText(env, chatId,
-        `PDFify بوت مفتوح المصدر بترخيص AGPL-3.0.\nالكود كاملاً: ${env.SOURCE_URL || SOURCE_URL}`);
+      await handleSource(env, chatId, userId);
       return;
     case "/queue":
     case "/list": {
@@ -3510,9 +4507,15 @@ async function handleUpdate(env, update, origin) {
       }
       return;
     }
-    default:
+    default: {
+      const importUrl = extractImportUrl(text);
+      if (importUrl) {
+        await handleUrlImport(env, message, importUrl);
+        return;
+      }
       await sendText(env, chatId,
-        "أرسل صورة أو ملف PDF أو مستنداً واختر من الأزرار، أو اكتب /help لشرح الخدمات.\nوإذا واجهت خطأ بالبوت اكتب /report.");
+        "أرسل صورة أو ملف PDF أو مستنداً أو رابطاً مباشراً لملف، واختر من الأزرار، أو اكتب /help لشرح الخدمات.\nوإذا واجهت خطأ بالبوت اكتب /report.");
+    }
   }
 }
 
@@ -3589,7 +4592,7 @@ export default {
         pending: pending.length,
         paired: Boolean(await env.QUEUE.get("config:owner_id")),
         muse_link: "paused",
-        version: "3.0",
+        version: BOT_VERSION,
         reports_pending: (JSON.parse((await env.QUEUE.get("reports:list")) || "[]"))
           .filter((r) => r.status === "new").length,
         hf_helper: Boolean(env.HF_SPACE_URL && env.HF_SHARED_SECRET),
@@ -3604,7 +4607,7 @@ export default {
           "image-formats-jpg-png-webp-gif-bmp-tiff-ico-ppm", "images-to-pptx",
           "images-to-docx", "smart-compress", "watermark-opacity", "output-naming",
           "office-extract", "zip-extract", "pdf-nup", "pdf-sanitize",
-          "report-command", "menu-commands",
+          "report-command", "menu-commands", "url-import-60mb", "url-import-fast-cache-parallel", "auto-compress-50mb", "split-merge-back", "source-link-and-zip",
         ],
       });
     }
@@ -3679,13 +4682,23 @@ export default {
     if (path === "/muse/reply" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
       if (!body.chat_id || !body.text) return json({ ok: false, error: "chat_id and text required" }, 400);
-      const result = await sendText(env, body.chat_id, body.text, body.reply_to_message_id);
+      // "owner" resolves to the paired owner's private chat without
+      // exposing their id to the caller.
+      const chatId = body.chat_id === "owner"
+        ? Number(await env.QUEUE.get("config:owner_id"))
+        : body.chat_id;
+      if (!chatId) return json({ ok: false, error: "owner not paired" }, 409);
+      const result = await sendText(env, chatId, body.text, body.reply_to_message_id);
       return json(result, result.ok ? 200 : 502);
     }
 
     if (path === "/muse/send-file" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
       if (!body.chat_id || !body.file_url) return json({ ok: false, error: "chat_id and file_url required" }, 400);
+      const chatId = body.chat_id === "owner"
+        ? Number(await env.QUEUE.get("config:owner_id"))
+        : body.chat_id;
+      if (!chatId) return json({ ok: false, error: "owner not paired" }, 409);
       const methods = { photo: ["sendPhoto", "photo"], video: ["sendVideo", "video"], audio: ["sendAudio", "audio"], document: ["sendDocument", "document"] };
       const [method, field] = methods[body.type] || methods.document;
       let fileUrl;
@@ -3707,7 +4720,7 @@ export default {
       if (fileBytes.length > 49 * 1024 * 1024) return json({ ok: false, error: "file too large" }, 413);
       const blob = new Blob([fileBytes]);
       const form = new FormData();
-      form.append("chat_id", String(body.chat_id));
+      form.append("chat_id", String(chatId));
       if (body.caption) form.append("caption", String(body.caption).slice(0, 1024));
       form.append(field, blob, body.file_name || "file");
       const res = await fetch(`${TG}/bot${env.BOT_TOKEN}/${method}`, { method: "POST", body: form });
@@ -3732,3 +4745,5 @@ export default {
     return json({ ok: false, error: "not found" }, 404);
   },
 };
+
+export { compressToFit, splitToFit };
